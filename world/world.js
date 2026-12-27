@@ -24,6 +24,7 @@ async function start() {
 
 	const handles = [null]; // Handle 0 is the canvas, filled in as each frame needs it.
 	const stats = createStats(device, timed);
+	let reading = null; // The GPU times of the latest frame, once they arrive.
 	let encoder = null;
 	let pass = null;
 
@@ -46,11 +47,12 @@ async function start() {
 				handles[handle].destroy?.(); // Views have nothing to destroy.
 				handles[handle] = null;
 			},
-			gpu_write: (buffer, at, length) => device.queue.writeBuffer(handles[buffer], 0, wasm.memory.buffer, at, length * 4),
+			gpu_write: (buffer, offset, at, length) => device.queue.writeBuffer(handles[buffer], offset, wasm.memory.buffer, at, length * 4),
 			gpu_begin_pass(at, length) {
 				encoder ??= device.createCommandEncoder();
 				handles[0] = context.getCurrentTexture().createView();
-				pass = encoder.beginRenderPass({ ...describe(at, length), ...stats.pass() });
+				const description = describe(at, length);
+				pass = encoder.beginRenderPass({ ...description, ...stats.pass(description.label) });
 			},
 			gpu_set_pipeline: (pipeline) => pass.setPipeline(handles[pipeline]),
 			gpu_set_bind_group: (slot, group) => pass.setBindGroup(slot, handles[group]),
@@ -64,7 +66,7 @@ async function start() {
 				stats.resolve(encoder);
 				device.queue.submit([encoder.finish()]);
 				encoder = null;
-				stats.read();
+				reading = stats.read();
 			},
 			page_label(place, x, y, visible) {
 				labels[place].hidden = !visible || x < 0 || x > 1;
@@ -103,6 +105,20 @@ async function start() {
 		wasm.world_resize(world, canvas.width, canvas.height);
 	}).observe(canvas);
 
+	document.body.classList.add("is-live");
+	if (new URLSearchParams(location.search).has("flythru")) {
+		await flyThru({
+			length: wasm.world_flythru_length(),
+			draw(seconds) {
+				wasm.world_flythru(world, seconds);
+				wasm.world_frame(world, ...grid, 0, 0, 0, 0, 0, 1);
+				return reading;
+			},
+			idle: () => device.queue.onSubmittedWorkDone(),
+			stats,
+		});
+	}
+
 	let last = performance.now();
 	requestAnimationFrame(function draw(now) {
 		const held = (...codes) => Number(!popup.open && codes.some((code) => keys.has(code)));
@@ -121,7 +137,63 @@ async function start() {
 		last = now;
 		requestAnimationFrame(draw);
 	});
-	document.body.classList.add("is-live");
+}
+
+/**
+ * The benchmark behind /?flythru. Every run draws the same frames, one straight after another:
+ * waiting for the display would let the GPU slow its clock and blur the timings.
+ */
+async function flyThru({ length, draw, idle, stats }) {
+	const RATE = 60;
+	const LEGS = ["lake", "shore", "river", "loop"];
+	const middle = (list, part = 0.5) => list.toSorted((a, b) => a - b)[Math.floor((list.length - 1) * part)];
+	const frames = [];
+	stats.record(true);
+	for (let i = -60; i <= length * RATE; i++) {
+		const began = performance.now();
+		const reading = draw(Math.max(i, 0) / RATE);
+		const cpu = performance.now() - began;
+		const passes = await reading;
+		await idle();
+		if (i >= 0) {
+			// The first second only warms up. Without GPU timers, the wait for the frame has to do.
+			frames.push({ cpu, passes, gpu: passes?.total ?? performance.now() - began });
+		}
+	}
+	stats.record(false);
+
+	const gpu = frames.map((frame) => frame.gpu);
+	const names = [...new Set(frames.flatMap((frame) => Object.keys(frame.passes ?? {})))].filter((name) => name !== "total");
+	const result = {
+		size: `${canvas.width}x${canvas.height}`,
+		frames: frames.length,
+		timer: frames[0].passes ? "gpu" : "wall clock",
+		mean: gpu.reduce((sum, value) => sum + value, 0) / gpu.length,
+		median: middle(gpu),
+		p95: middle(gpu, 0.95),
+		worst: Math.max(...gpu),
+		cpu: middle(frames.map((frame) => frame.cpu)),
+		legs: Object.fromEntries(LEGS.map((name, i) => [name, middle(gpu.slice((i * gpu.length) / LEGS.length, ((i + 1) * gpu.length) / LEGS.length))])),
+		// Of the frames that have the pass.
+		passes: Object.fromEntries(names.map((name) => [name, middle(frames.flatMap((frame) => frame.passes?.[name] ?? []))])),
+		redraws: frames.filter((frame) => frame.passes?.shadows).length,
+	};
+	console.log("flythru", JSON.stringify(result, (_, value) => (typeof value === "number" ? Math.round(value * 100) / 100 : value)));
+	const row = ([name, value]) => `${name.padEnd(9)}${value.toFixed(2)} ms`;
+	const { mean, median, p95, worst, cpu } = result;
+	stats.show(
+		[
+			`flythru, ${result.frames} frames at ${result.size}`,
+			`timed by ${result.timer}`,
+			"",
+			...Object.entries({ mean, median, p95, worst, cpu }).map(row),
+			"",
+			...Object.entries(result.legs).map(row),
+			"",
+			...Object.entries(result.passes).map(row),
+			`shadows redrawn in ${result.redraws} frames`,
+		].join("\n"),
+	);
 }
 
 /** The panel that ` shows and hides. It measures nothing while hidden. */
@@ -132,6 +204,8 @@ function createStats(device, timed) {
 	const resolved = timed && device.createBuffer({ size: passes * 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
 	const readable = timed && device.createBuffer({ size: passes * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
 	let shown = false;
+	let recording = false;
+	let labels = [];
 	let used = 0;
 	let copied = 0;
 	let draws = 0;
@@ -151,10 +225,20 @@ function createStats(device, timed) {
 
 	const mean = (list) => list.reduce((sum, value) => sum + value, 0) / list.length;
 	return {
-		pass() {
-			if (!timed || !shown || used === passes) {
+		record(on) {
+			recording = on;
+		},
+		/** Hold a finished report on the panel until ` hides it. */
+		show(report) {
+			shown = false;
+			panel.showPopover();
+			panel.textContent = report;
+		},
+		pass(label) {
+			if (!timed || !(shown || recording) || used === passes) {
 				return {};
 			}
+			labels[used] = label;
 			const at = used++ * 2;
 			return { timestampWrites: { querySet: queries, beginningOfPassWriteIndex: at, endOfPassWriteIndex: at + 1 } };
 		},
@@ -171,19 +255,30 @@ function createStats(device, timed) {
 			}
 			used = 0;
 		},
+		/** Answers the milliseconds of each pass, and of them all as `total`. */
 		async read() {
 			if (!copied) {
-				return;
+				return null;
 			}
 			const count = copied * 2;
+			const names = labels.slice(0, copied);
 			copied = 0;
 			await readable.mapAsync(GPUMapMode.READ);
 			const times = new BigUint64Array(readable.getMappedRange(0, count * 8)).slice();
 			readable.unmap();
-			// Passes can overlap, so take the whole span and not their sum.
 			const starts = times.filter((_, i) => i % 2 === 0).sort();
 			const ends = times.filter((_, i) => i % 2 === 1).sort();
-			gpu.push(Number(ends.at(-1) - starts[0]) / 1e6);
+			// Passes overlap on some GPUs, so count each from when the one before it finished.
+			const spent = {};
+			let finished = 0n;
+			names.forEach((name, i) => {
+				const [start, end] = [times[i * 2], times[i * 2 + 1]];
+				spent[name] = Math.max(Number(end - (start > finished ? start : finished)) / 1e6, 0);
+				finished = end > finished ? end : finished;
+			});
+			spent.total = Number(ends.at(-1) - starts[0]) / 1e6;
+			gpu.push(spent.total);
+			return spent;
 		},
 		frame(elapsed, busy, memory) {
 			if (shown) {

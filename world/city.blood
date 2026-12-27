@@ -99,7 +99,7 @@ fn read_ground(mut r: Reader, data: [u16], mut m: Mesh, mut points: Vec<math.Vec
     }
 }
 
-fn read_solid(mut r: Reader, data: [u16], mut m: Mesh, mut grid: [f32], mut points: Vec<math.Vec2>, seed: u32) {
+fn read_solid(mut r: Reader, data: [u16], mut m: Mesh, mut fine: Mesh, mut grid: [f32], mut points: Vec<math.Vec2>, seed: u32) {
     let style = r.next(data).to_u32()
     let look = paint(style, r.next(data).to_u32(), seed)
     let base = r.next(data).to_f32() * 0.1
@@ -166,7 +166,7 @@ fn read_solid(mut r: Reader, data: [u16], mut m: Mesh, mut grid: [f32], mut poin
         let c = points[k]
         m.tri(v3(a.x, tops[i], a.y), v3(b.x, tops[j], b.y), v3(c.x, tops[k], c.y), look)
         if top > STREET_LEVEL { raise_tri(mut grid, a, b, c, top) }
-        if !sloped && style != PLAIN && top > STREET_LEVEL + 5.0 { roof_plant(mut m, a, b, c, top, r.at + f) }
+        if !sloped && style != PLAIN && top > STREET_LEVEL + 5.0 { roof_plant(mut fine, a, b, c, top, r.at + f) }
     }
 }
 
@@ -253,11 +253,12 @@ fn read_trees(mut r: Reader, data: [u16], mut m: Mesh, mut grid: [f32], mut poin
 /// Room for the landmarks and roof plant, which the file does not count.
 const ADDED: u64 = 700000
 
-/// Build the whole city, and fill `grid` with its heights.
-fn build_city(data: [u16], mut grid: [f32]) -> Mesh {
+/// Build the whole city, and fill `grid` with its heights. The second mesh holds the small things.
+fn build_city(data: [u16], mut grid: [f32]) -> (Mesh, Mesh) {
     for h in mut grid { h = 0.0 }
     let count = data[0].to_u64() + data[1].to_u64() * 65536
-    let m = Mesh { data: Vec.with_capacity((count + ADDED) * VERTEX_FLOATS), trees: [], cars: [] }
+    let m = Mesh { data: Vec.with_capacity((count + 40000) * VERTEX_FLOATS), trees: [], cars: [] }
+    let fine = Mesh { data: Vec.with_capacity(ADDED * VERTEX_FLOATS), trees: [], cars: [] }
     let far: f32 = 60000.0
     m.quad(v3(-far, 0.0, -far), v3(far, 0.0, -far), v3(far, 0.0, far), v3(-far, 0.0, far), paint(WATER, 0, 0))
 
@@ -270,9 +271,9 @@ fn build_city(data: [u16], mut grid: [f32]) -> Mesh {
             read_ground(mut r, data, mut m, mut points)
         } else if record == 2 {
             seed += 1
-            read_solid(mut r, data, mut m, mut grid, mut points, seed * 37)
+            read_solid(mut r, data, mut m, mut fine, mut grid, mut points, seed * 37)
         } else if record == 4 {
-            read_ribbon(mut r, data, mut m, mut points)
+            read_ribbon(mut r, data, mut fine, mut points)
         } else if record == 3 {
             read_trees(mut r, data, mut m, mut grid, mut points)
         } else {
@@ -281,7 +282,7 @@ fn build_city(data: [u16], mut grid: [f32]) -> Mesh {
     }
     hancock(mut m, mut grid)
     wheel(mut m, mut grid)
-    m
+    (m, fine)
 }
 
 fn height_at(grid: [f32], x: f32, z: f32) -> f32 {

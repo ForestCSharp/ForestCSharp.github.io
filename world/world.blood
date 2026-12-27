@@ -32,6 +32,7 @@ pub struct World {
     /// The middle of the nearby shadow map.
     near: math.Vec2
     flight: Flight
+    tiles: [Tile; 286]
     gpu: Resources
 }
 
@@ -227,19 +228,29 @@ fn push4(mut out: Vec<f32>, v: math.Vec3, w: f32) {
     for f in [v.x, v.y, v.z, w] { out.push(f) }
 }
 
-/// `Frame` in shader.blood, float by float.
-fn World.frame_data(w: World) -> Vec<f32> {
+fn World.views(w: World) -> Views {
     let c = w.camera()
-    let out: Vec<f32> = Vec.with_capacity(FRAME_FLOATS)
     let view = math.Mat4.look_to_rh(w.eye, c.forward, math.Vec3.Y)
-    push_mat(mut out, math.Mat4.perspective_infinite_reverse_rh(2.0f32 * std.f32.atan(c.tan_y), w.aspect, 1.0).mul(view))
     // The sun is low, so the city is far wider than it is tall from there.
     let middle = v3(-350.0, 120.0, -300.0)
     let light = math.Mat4.look_at_rh(middle.add(SUN.scale(5000.0)), middle, math.Vec3.Y)
-    push_mat(mut out, math.Mat4.orthographic_rh_zo(-3200.0, 3200.0, -1150.0, 1150.0, 1000.0, 9000.0).mul(light))
     let close = v3(w.near.x, 60.0, w.near.y)
     let close_light = math.Mat4.look_at_rh(close.add(SUN.scale(2000.0)), close, math.Vec3.Y)
-    push_mat(mut out, math.Mat4.orthographic_rh_zo(-NEAR_REACH, NEAR_REACH, -420.0, 420.0, 100.0, 3900.0).mul(close_light))
+    Views {
+        eye: w.eye
+        camera: math.Mat4.perspective_infinite_reverse_rh(2.0f32 * std.f32.atan(c.tan_y), w.aspect, 1.0).mul(view)
+        far_light: math.Mat4.orthographic_rh_zo(-3200.0, 3200.0, -1150.0, 1150.0, 1000.0, 9000.0).mul(light)
+        near_light: math.Mat4.orthographic_rh_zo(-NEAR_REACH, NEAR_REACH, -420.0, 420.0, 100.0, 3900.0).mul(close_light)
+    }
+}
+
+/// `Frame` in shader.blood, float by float.
+fn World.frame_data(w: World, views: Views) -> Vec<f32> {
+    let c = w.camera()
+    let out: Vec<f32> = Vec.with_capacity(FRAME_FLOATS)
+    push_mat(mut out, views.camera)
+    push_mat(mut out, views.far_light)
+    push_mat(mut out, views.near_light)
     push4(mut out, w.eye, w.time)
     push4(mut out, c.right.scale(c.tan_x), 0.0)
     push4(mut out, c.up.scale(c.tan_y), 0.0)
@@ -262,6 +273,7 @@ fn start_view(gpu: Resources) -> World {
         shadowed: 0
         near: math.Vec2.ZERO
         flight: Flight { from: math.Vec3.ZERO, yaw: 0.0, pitch: 0.0, time: 0.0, length: 0.0, cruise: 0.0, place: 0 }
+        tiles: [NO_TILE; 286]
         gpu
     }
 }
@@ -276,9 +288,9 @@ pub fn world_grid_len() -> u32 { (GRID_WIDTH * GRID_DEPTH).to_u32() }
 /// Read city.bin, fill `w` and `grid`, which JavaScript allocated, and upload the city.
 @export("world_init")
 pub fn init(mut w: World, mut grid: [f32], city: [u16]) needs { Gpu } {
-    let mesh = build_city(city, mut grid)
+    let (mesh, fine) = build_city(city, mut grid)
     w = start_view(NO_GPU)
-    w.gpu = create_resources(mesh.data, mesh.trees, mesh.cars, w.frame_data())
+    w.gpu = create_resources(mesh, fine, w.frame_data(w.views()), mut w.tiles)
 }
 
 @export("world_resize")
@@ -286,7 +298,7 @@ pub fn resize(mut w: World, width: u32, height: u32) needs { Gpu } {
     if width == 0 || height == 0 { return }
     let old = w.gpu.targets
     if old.color != 0 {
-        for id in [old.color_view, old.depth_view, old.light_view, old.bloom_view, old.bloom_group, old.present_group, old.color, old.depth, old.light, old.bloom] { Gpu.destroy(id) }
+        for id in [old.color_view, old.depth_view, old.light_view, old.small_view, old.bloom_view, old.shrink_group, old.bloom_group, old.present_group, old.color, old.depth, old.light, old.small, old.bloom] { Gpu.destroy(id) }
     }
     w.gpu.targets = create_targets(w.gpu, width, height)
     w.aspect = width.to_f32() / height.to_f32()
@@ -327,6 +339,52 @@ pub fn travel(mut w: World, grid: [f32], place: u32) {
     if place < 3 { w.fly(grid, place) }
 }
 
+/// Where the flythru passes, and what it looks at, `FLYTHRU_STEP` seconds apart: in from the
+/// lake, low over the water, up the river between the towers, then out above the Loop.
+const FLYTHRU: [(math.Vec3, math.Vec3); 9] = [
+    (math.Vec3 { x: 5400.0, y: 260.0, z: 620.0 }, math.Vec3 { x: 0.0, y: 190.0, z: -150.0 }),
+    (math.Vec3 { x: 4100.0, y: 190.0, z: 470.0 }, math.Vec3 { x: 0.0, y: 180.0, z: -200.0 }),
+    (math.Vec3 { x: 2900.0, y: 90.0, z: 120.0 }, math.Vec3 { x: 0.0, y: 170.0, z: -250.0 }),
+    (math.Vec3 { x: 1900.0, y: 45.0, z: -260.0 }, math.Vec3 { x: -100.0, y: 130.0, z: -390.0 }),
+    (math.Vec3 { x: 1150.0, y: 40.0, z: -385.0 }, math.Vec3 { x: -300.0, y: 100.0, z: -400.0 }),
+    (math.Vec3 { x: 560.0, y: 42.0, z: -392.0 }, math.Vec3 { x: -600.0, y: 110.0, z: -380.0 }),
+    (math.Vec3 { x: 120.0, y: 120.0, z: -360.0 }, math.Vec3 { x: -800.0, y: 150.0, z: 0.0 }),
+    (math.Vec3 { x: -120.0, y: 330.0, z: -300.0 }, math.Vec3 { x: -900.0, y: 260.0, z: 550.0 }),
+    (math.Vec3 { x: -250.0, y: 480.0, z: -150.0 }, math.Vec3 { x: -904.0, y: 300.0, z: 681.0 }),
+]
+const FLYTHRU_STEP: f32 = 2.5
+
+@export("world_flythru_length")
+pub fn flythru_length() -> f32 { (FLYTHRU.len() - 1).to_f32() * FLYTHRU_STEP }
+
+/// A smooth curve through `b` and `c`.
+fn curve(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, t: f32) -> math.Vec3 {
+    b.scale(2.0).add(c.sub(a).scale(t))
+        .add(a.scale(2.0).sub(b.scale(5.0)).add(c.scale(4.0)).sub(d).scale(t * t))
+        .add(b.scale(3.0).sub(a).sub(c.scale(3.0)).add(d).scale(t * t * t))
+        .scale(0.5)
+}
+
+/// Put the camera `seconds` into the flythru, the same on every run. Draw it with a `dt` of 0.
+@export("world_flythru")
+pub fn flythru(mut w: World, seconds: f32) {
+    let last = FLYTHRU.len() - 1
+    let at = std.f32.clamp(seconds / FLYTHRU_STEP, 0.0, last.to_f32())
+    let i = std.num.min(at.to_u64(), last - 1)
+    let t = at - i.to_f32()
+    let (a, a_look) = FLYTHRU[if i == 0 { 0 } else { i - 1 }]
+    let (b, b_look) = FLYTHRU[i]
+    let (c, c_look) = FLYTHRU[i + 1]
+    let (d, d_look) = FLYTHRU[std.num.min(i + 2, last)]
+    w.eye = curve(a, b, c, d, t)
+    let to = curve(a_look, b_look, c_look, d_look, t).sub(w.eye)
+    w.yaw = std.f32.atan2(to.x, -to.z)
+    w.pitch = std.f32.atan2(to.y, std.f32.sqrt(to.x * to.x + to.z * to.z))
+    w.velocity = math.Vec3.ZERO
+    w.flight.length = 0.0
+    w.time = seconds
+}
+
 /// Advance `dt` seconds and draw. `motion` is 0 to hold the water and clouds still.
 @export("world_frame")
 pub fn frame(mut w: World, grid: [f32], dt: f32, motion: f32, ahead: f32, aside: f32, rise: f32, boost: f32) needs { Gpu, Page } {
@@ -348,7 +406,8 @@ pub fn frame(mut w: World, grid: [f32], dt: f32, motion: f32, ahead: f32, aside:
     let near = math.Vec2.new(std.f32.round(ahead_of.x / 150.0) * 150.0, std.f32.round(ahead_of.z / 150.0) * 150.0)
     let moved = w.shadowed == 0 || near.x != w.near.x || near.y != w.near.y
     w.near = near
-    render(w.gpu, w.frame_data(), w.shadowed == 0, moved)
+    let views = w.views()
+    render(w.gpu, w.frame_data(views), w.tiles, views, w.shadowed == 0, moved)
     w.shadowed = 1
     for i in 0..3u64 {
         match w.project(label_point(PLACES[i])) {

@@ -295,15 +295,23 @@ struct Tree {
 }
 
 // A trunk and crown turned about the middle, then pushed about so no two match.
+// Farther trees are the later corners: 5 round by 4 up, then 4 by 3.
 fn tree_point(i: u32, tree: vec4f) -> array<vec3f, 2> {
   let quad = array<vec2u, 6>(vec2u(0, 0), vec2u(1, 0), vec2u(1, 1), vec2u(0, 0), vec2u(1, 1), vec2u(0, 1))[i % 6u];
-  let row = i / 42u + quad.y;
-  let turn = f32(((i / 6u) % 7u + quad.x) % 7u) / 7.0 * 2.0 * PI + tree.w * 6.0;
-  let profile = array<vec2f, 7>(vec2f(0.0, 0.05), vec2f(0.24, 0.035), vec2f(0.27, 0.62), vec2f(0.46, 1.0), vec2f(0.70, 0.88), vec2f(0.91, 0.48), vec2f(1.0, 0.0))[row];
+  var round = 7u;
+  var first = 0u;
+  if (i >= 252u) { round = 5u; first = 252u; }
+  if (i >= 372u) { round = 4u; first = 372u; }
+  let face = (i - first) / 6u;
+  let row = face / round + quad.y;
+  let turn = f32((face % round + quad.x) % round) / f32(round) * 2.0 * PI + tree.w * 6.0;
+  var profile = array<vec2f, 7>(vec2f(0.0, 0.05), vec2f(0.24, 0.035), vec2f(0.27, 0.62), vec2f(0.46, 1.0), vec2f(0.70, 0.88), vec2f(0.91, 0.48), vec2f(1.0, 0.0))[row];
+  if (round == 5u) { profile = array<vec2f, 5>(vec2f(0.0, 0.05), vec2f(0.25, 0.35), vec2f(0.46, 1.06), vec2f(0.80, 0.80), vec2f(1.0, 0.0))[row]; }
+  if (round == 4u) { profile = array<vec2f, 4>(vec2f(0.12, 0.1), vec2f(0.40, 1.12), vec2f(0.78, 0.92), vec2f(1.0, 0.0))[row]; }
   let around = vec3f(cos(turn), 0.0, sin(turn));
   let height = tree.z * 9.5;
   var p = around * profile.y * tree.z * 3.7 + vec3f(0.0, profile.x * height, 0.0);
-  if (row > 1u) { p += (vec3f(hash(vec2f(turn * 9.0, tree.w * 91.0)), hash(vec2f(f32(row), turn * 5.0)), hash(vec2f(tree.w * 57.0, turn * 7.0 + f32(row)))) - 0.5) * tree.z * 1.7 * (1.0 - step(6.0, f32(row)) * 0.7); }
+  if (round == 7u && row > 1u) { p += (vec3f(hash(vec2f(turn * 9.0, tree.w * 91.0)), hash(vec2f(f32(row), turn * 5.0)), hash(vec2f(tree.w * 57.0, turn * 7.0 + f32(row)))) - 0.5) * tree.z * 1.7 * (1.0 - step(6.0, f32(row)) * 0.7); }
   let n = normalize(vec3f(around.x * profile.y, (profile.x - 0.55) * 1.7, around.z * profile.y));
   return array<vec3f, 2>(p + vec3f(tree.x, 3.0, tree.y), n);
 }
@@ -694,11 +702,13 @@ fn water(world: vec3f, dir: vec3f, far: f32) -> vec3f {
     let across = vec2f(cos(a), sin(a));
     // Long crests: stretched sideways to the wind.
     let q = vec2f(dot(world.xz, across), dot(world.xz, vec2f(-across.y, across.x)) * 0.38) / wave + vec2f(t * 1.25 / sqrt(wave), f32(i) * 19.0);
-    let e = 0.12;
-    let m = noise(q);
-    let g = vec2f(noise(q + vec2f(e, 0.0)) - m, noise(q + vec2f(0.0, e)) - m) / e;
     let shown = 1.0 - smoothstep(0.25, 1.2, span / wave);
-    slope += (across * g.x + vec2f(-across.y, across.x) * g.y * 0.38) * steep * shown;
+    if (shown > 0.0) {
+      let e = 0.12;
+      let m = noise(q);
+      let g = vec2f(noise(q + vec2f(e, 0.0)) - m, noise(q + vec2f(0.0, e)) - m) / e;
+      slope += (across * g.x + vec2f(-across.y, across.x) * g.y * 0.38) * steep * shown;
+    }
     lost += steep * steep * (1.0 - shown);
     wave *= 0.52;
     steep *= 1.10;
@@ -781,13 +791,22 @@ fn water(world: vec3f, dir: vec3f, far: f32) -> vec3f {
   let dir = away / far;
   let size = fwidth(v.world.x) + fwidth(v.world.y) + fwidth(v.world.z);
   let close = 1.0 - smoothstep(0.15, 0.9, size);
-  let leaf = noise3(v.world * 5.5) * 0.6 + noise3(v.world * 13.0) * 0.4;
+  // Leaves are only worth working out where they can be seen.
+  var leaf = 0.5;
+  var ruffle = vec3f(0.5);
+  if (close > 0.0) {
+    leaf = noise3(v.world * 5.5) * 0.6 + noise3(v.world * 13.0) * 0.4;
+  }
+  let near = 1.0 - smoothstep(1.2, 3.0, size);
+  if (near > 0.0) {
+    ruffle = vec3f(noise3(v.world * 1.7), noise3(v.world * 1.7 + 9.0), noise3(v.world * 1.7 + 21.0));
+  }
   let clump = noise3(v.world * 1.25 + v.seed * 20.0);
   let crown = smoothstep(0.23, 0.27, v.up);
   // Ragged at the edges, where the crown is thin.
   let edge = abs(dot(normalize(v.normal), dir));
   let thin = mix(1.0, smoothstep(0.0, 0.14, leaf * 0.65 + clump * 0.55 - 0.72 + edge * 0.85), crown * close);
-  let bumped = normalize(v.normal + (vec3f(noise3(v.world * 1.7), noise3(v.world * 1.7 + 9.0), noise3(v.world * 1.7 + 21.0)) - 0.5) * 1.5);
+  let bumped = normalize(v.normal + (ruffle - 0.5) * 1.5 * near);
   let turn = hash(v.clip.xy);
   let shade = sunlit(v.world, v.normal * 3.0, turn * 6.28);
   var green = mix(vec3f(0.038, 0.060, 0.016), vec3f(0.075, 0.092, 0.026), hash(vec2f(v.seed * 91.0, 4.0)));
@@ -879,16 +898,28 @@ struct SkyVarying {
 
 // ---- The lens ----
 
-// One wide blur of an eighth-size picture, for light that spreads in the lens.
+// The picture at an eighth of its size, each pixel the average of the 64 it covers.
+@fragment fn shrink_fs(v: Screen) -> @location(0) vec4f {
+  let texel = 1.0 / vec2f(textureDimensions(post_in));
+  var sum = vec3f(0.0);
+  for (var y = 0; y < 4; y++) {
+    for (var x = 0; x < 4; x++) {
+      sum += min(textureSampleLevel(post_in, post_sampler, v.uv + (vec2f(f32(x), f32(y)) * 2.0 - 3.0) * texel, 0.0).rgb, vec3f(30.0));
+    }
+  }
+  return vec4f(sum / 16.0, 1.0);
+}
+
+// Blurred, for light that spreads in the lens. Blurring the small picture keeps the reads close together.
 @fragment fn bloom_fs(v: Screen) -> @location(0) vec4f {
-  let texel = 5.0 / vec2f(textureDimensions(post_in));
+  let texel = 1.0 / vec2f(textureDimensions(post_in));
   var sum = vec3f(0.0);
   var total = 0.0;
-  for (var y = -6; y <= 6; y++) {
-    for (var x = -6; x <= 6; x++) {
+  for (var y = -3; y <= 3; y++) {
+    for (var x = -3; x <= 3; x++) {
       let o = vec2f(f32(x), f32(y));
-      let w = exp(-dot(o, o) * 0.09);
-      sum += min(textureSampleLevel(post_in, post_sampler, v.uv + o * texel, 0.0).rgb, vec3f(30.0)) * w;
+      let w = exp(-dot(o, o) * 0.23);
+      sum += textureSampleLevel(post_in, post_sampler, v.uv + o * texel, 0.0).rgb * w;
       total += w;
     }
   }

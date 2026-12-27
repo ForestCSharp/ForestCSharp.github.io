@@ -18,9 +18,10 @@ test "real buildings stand where they should, as tall as they should" {
     provide { std.sys.Host } {
         let city = read_city()?
         let grid = empty_grid()
-        let m = build_city(city, mut grid)
+        let (m, fine) = build_city(city, mut grid)
         let count = city[0].to_u32() + city[1].to_u32() * 65536
-        assert m.vertices() > count && m.vertices() < count + ADDED.to_u32()
+        let total = m.vertices() + fine.vertices()
+        assert total > count && total < count + ADDED.to_u32()
         // Sears, Hancock's masts, St. Regis, Aon, Trump's spire, the Board of Trade, and open water.
         let expected: [(f32, f32, f32); 7] = [
             (-912.0, 681.0, 527.0), (157.7, -1536.0, 457.0), (601.0, -252.0, 363.0), (285.0, -31.0, 346.0),
@@ -122,5 +123,54 @@ test "free flight never enters a building, and flights to landmarks go round the
 }
 
 test "the frame matches the shader's uniform block" {
-    assert start_view(NO_GPU).frame_data().len() == FRAME_FLOATS
+    let w = start_view(NO_GPU)
+    assert w.frame_data(w.views()).len() == FRAME_FLOATS
+}
+
+test "the flythru comes in from farther out than the start and misses every building" {
+    provide { std.sys.Host } {
+        let grid = empty_grid()
+        let _ = build_city(read_city()?, mut grid)
+        let w = start_view(NO_GPU)
+        flythru(mut w, 0.0)
+        assert w.eye.x > START.x + 1000.0
+        let frames = (flythru_length() * 60.0).to_u64()
+        for i in 0..=frames {
+            flythru(mut w, i.to_f32() / 60.0)
+            assert w.eye.y > height_near(grid, w.eye.x, w.eye.z) + MARGIN
+        }
+    }
+}
+
+test "skipping tiles never hides a corner that is on screen" {
+    provide { std.sys.Host } {
+        let grid = empty_grid()
+        let (m, _) = build_city(read_city()?, mut grid)
+        let tiles: [Tile; 286] = [NO_TILE; 286]
+        let (order, counts) = by_tile(m.data)
+        let from: u64 = 0
+        let run: Vec<f32> = []
+        for i in 0..TILE_COUNT {
+            gather(m.data, order, from, counts[i].to_u64(), mut run, mut tiles[i])
+            from += counts[i].to_u64()
+        }
+        // Every triangle is somewhere, once.
+        assert run.len() == m.data.len()
+        let on_screen: u64 = 0
+        for view in 0..40u64 {
+            let w = start_view(NO_GPU)
+            w.eye = v3(4000.0f32 - 6000.0 * chance(11, view), 10.0f32 + 700.0 * chance(12, view), 2500.0f32 - 5500.0 * chance(13, view))
+            w.yaw = chance(14, view) * std.f32.TAU
+            w.pitch = chance(15, view) - 0.7
+            let sides = sides_of(w.views().camera)
+            for k in 0..2000u64 {
+                let at = std.rand.splitmix_word(100 + view, k) % (m.data.len() / (3 * VERTEX_FLOATS)) * 3 * VERTEX_FLOATS
+                let .Some(p) = w.project(v3(m.data[at], m.data[at + 1], m.data[at + 2])) else { continue }
+                if p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 { continue }
+                on_screen += 1
+                assert tiles[tile_of(m.data, at)].in_view(sides)
+            }
+        }
+        assert on_screen > 5000
+    }
 }

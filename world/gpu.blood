@@ -7,7 +7,8 @@ extern service Gpu {
     fn create(kind: [u8], desc: [u8]) -> u32 = "gpu_create";
     fn view(texture: u32) -> u32 = "gpu_view";
     fn destroy(handle: u32) = "gpu_destroy";
-    fn write(buffer: u32, data: [f32]) = "gpu_write";
+    /// `offset` is in bytes.
+    fn write(buffer: u32, offset: u32, data: [f32]) = "gpu_write";
     fn begin_pass(desc: [u8]) = "gpu_begin_pass";
     fn set_pipeline(pipeline: u32) = "gpu_set_pipeline";
     fn set_bind_group(slot: u32, group: u32) = "gpu_set_bind_group";
@@ -33,7 +34,7 @@ const UNIFORM_USAGE: u32 = 72 // UNIFORM | COPY_DST
 
 fn buffer(data: [f32], usage: u32) -> u32 needs { Gpu } {
     let id = create("createBuffer", "{\"size\":${data.len() * 4},\"usage\":$usage}")
-    Gpu.write(id, data)
+    Gpu.write(id, 0, data)
     id
 }
 
@@ -44,6 +45,9 @@ const TOP_DEPTH: u32 = 2304
 const OPEN_LAYERS: u32 = 20
 /// Corners of one tree in `tree_point`.
 const TREE_CORNERS: u32 = 252
+/// Simpler trees follow it, for farther off.
+const MIDDLE_TREE_CORNERS: u32 = 120
+const FAR_TREE_CORNERS: u32 = 72
 /// Corners of one car in `car_vs`.
 const CAR_CORNERS: u32 = 60
 
@@ -58,6 +62,7 @@ pub struct Pipelines {
     trees: u32
     cars: u32
     backdrop: u32
+    shrink: u32
     bloom: u32
     present: u32
 }
@@ -71,6 +76,9 @@ pub struct Targets {
     depth_view: u32
     light: u32
     light_view: u32
+    small: u32
+    small_view: u32
+    shrink_group: u32
     bloom: u32
     bloom_view: u32
     bloom_group: u32
@@ -83,11 +91,8 @@ pub struct Resources {
     pipelines: Pipelines
     targets: Targets
     vertices: u32
-    vertex_count: u32
     trees: u32
-    tree_count: u32
     cars: u32
-    car_count: u32
     frame: u32
     frame_group: u32
     far_view: u32
@@ -129,17 +134,18 @@ const HDR: str = "{\"format\":\"rgba16float\"}"
 const DEEP: str = "\"texture\":{\"sampleType\":\"depth\"}"
 const FLAT: str = "\"texture\":{}"
 
-fn begin(colors: str, depth: str) needs { Gpu } {
+/// `name` is what the flythru reports the pass as.
+fn begin(name: str, colors: str, depth: str) needs { Gpu } {
     let rest = if depth.len() == 0 { "" } else { ",\"depthStencilAttachment\":$depth" }
-    Gpu.begin_pass(std.bytes.of_str("{\"colorAttachments\":[$colors]$rest}"))
+    Gpu.begin_pass(std.bytes.of_str("{\"label\":\"$name\",\"colorAttachments\":[$colors]$rest}"))
 }
 
 fn paints(view: u32) -> str { "{\"view\":{\"ref\":$view},\"loadOp\":\"clear\",\"storeOp\":\"store\"}" }
 fn deepens(view: u32, clear: u32) -> str { "{\"view\":{\"ref\":$view},\"depthClearValue\":$clear,\"depthLoadOp\":\"clear\",\"depthStoreOp\":\"store\"}" }
 
 /// Fill a target with one full-screen draw.
-fn fill(pipeline: u32, target: str, frame_group: u32, group: u32, layer: u32) needs { Gpu } {
-    begin(target, "")
+fn fill(name: str, pipeline: u32, target: str, frame_group: u32, group: u32, layer: u32) needs { Gpu } {
+    begin(name, target, "")
     Gpu.set_pipeline(pipeline)
     Gpu.set_bind_group(0, frame_group)
     if group != 0 { Gpu.set_bind_group(1, group) }
@@ -147,15 +153,43 @@ fn fill(pipeline: u32, target: str, frame_group: u32, group: u32, layer: u32) ne
     Gpu.end_pass()
 }
 
+/// Write the city tile by tile, so that no second copy of it is ever needed.
+fn upload(city: u32, mesh: Mesh, fine: Mesh, mut tiles: [Tile]) needs { Gpu } {
+    let (order, counts) = by_tile(mesh.data)
+    let (fine_order, fine_counts) = by_tile(fine.data)
+    let at: u64 = 0
+    let fine_at: u64 = 0
+    let first: u32 = 0
+    let run: Vec<f32> = []
+    for i in 0..TILE_COUNT {
+        run.clear()
+        let t = NO_TILE
+        gather(mesh.data, order, at, counts[i].to_u64(), mut run, mut t)
+        gather(fine.data, fine_order, fine_at, fine_counts[i].to_u64(), mut run, mut t)
+        at += counts[i].to_u64()
+        fine_at += fine_counts[i].to_u64()
+        t.first = first
+        t.count = counts[i] * 3
+        t.fine = fine_counts[i] * 3
+        if run.len() > 0 { Gpu.write(city, first * VERTEX_FLOATS.to_u32() * 4, run) }
+        first += t.count + t.fine
+        tiles[i] = t
+    }
+}
+
 /// Upload the city and bake what never changes: the map from above, the openness and the sky.
-fn create_resources(vertices: [f32], trees: [f32], cars: [f32], first_frame: [f32]) -> Resources needs { Gpu } {
+fn create_resources(mesh: Mesh, fine: Mesh, first_frame: [f32], mut tiles: [Tile]) -> Resources needs { Gpu } {
     let code = std.json.encode(SHADER)
     let shader = create("createShaderModule", "{\"code\":$code}")
     let frame = buffer(first_frame, UNIFORM_USAGE)
     let frame_layout = create("createBindGroupLayout", "{\"entries\":[{\"binding\":0,\"visibility\":3,\"buffer\":{}}]}")
     let frame_group = create("createBindGroup", "{\"layout\":{\"ref\":$frame_layout},\"entries\":[{\"binding\":0,\"resource\":{\"buffer\":{\"ref\":$frame}}}]}")
-    let city = buffer(vertices, VERTEX_USAGE)
-    let city_count = (vertices.len() / VERTEX_FLOATS).to_u32()
+    let city_count = mesh.vertices() + fine.vertices()
+    let city = create("createBuffer", "{\"size\":${city_count.to_u64() * VERTEX_FLOATS * 4},\"usage\":$VERTEX_USAGE}")
+    upload(city, mesh, fine, mut tiles)
+    let trees = sort_instances(mesh.trees)
+    let cars = sort_instances(fine.cars)
+    count_instances(trees, cars, mut tiles)
 
     let top_layout = create("createBindGroupLayout", "{\"entries\":[${sees(3, DEEP)}]}")
     let baked_layout = create("createBindGroupLayout", "{\"entries\":[${sees(0, DEEP)},${sees(1, DEEP)},${sees(2, "\"sampler\":{\"type\":\"comparison\"}")},${sees(3, DEEP)},${sees(4, FLAT)},${sees(5, "\"texture\":{\"viewDimension\":\"3d\"}")},${sees(6, FLAT)},${sees(7, FLAT)},${sees(8, "\"sampler\":{}")},${sees(9, FLAT)}]}")
@@ -183,7 +217,7 @@ fn create_resources(vertices: [f32], trees: [f32], cars: [f32], first_frame: [f3
     let compare = create("createSampler", "{\"compare\":\"less\",\"magFilter\":\"linear\",\"minFilter\":\"linear\"}")
     let smooth = create("createSampler", "{\"addressModeU\":\"repeat\",\"magFilter\":\"linear\",\"minFilter\":\"linear\"}")
 
-    begin(paints(top_color), deepens(top_view, 0))
+    begin("bake", paints(top_color), deepens(top_view, 0))
     Gpu.set_pipeline(pipeline(alone, "${vertex_part(shader, "top_vs", corners)},${fragment_part(shader, "top_fs", "{\"format\":\"rgba8unorm\"}")},\"depthStencil\":{\"format\":\"depth32float\",\"depthWriteEnabled\":true,\"depthCompare\":\"greater\"}"))
     Gpu.set_bind_group(0, frame_group)
     Gpu.set_vertex_buffer(0, city)
@@ -192,12 +226,12 @@ fn create_resources(vertices: [f32], trees: [f32], cars: [f32], first_frame: [f3
     let top_group = create("createBindGroup", "{\"layout\":{\"ref\":$top_layout},\"entries\":[${holds(3, top_view)}]}")
     let opens = pipeline(with_top, "$screen,${fragment_part(shader, "openness_fs", "{\"format\":\"rgba8unorm\"}")}")
     for layer in 0..OPEN_LAYERS {
-        fill(opens, "{\"view\":{\"ref\":$open},\"depthSlice\":$layer,\"loadOp\":\"clear\",\"storeOp\":\"store\"}", frame_group, top_group, layer)
+        fill("bake", opens, "{\"view\":{\"ref\":$open},\"depthSlice\":$layer,\"loadOp\":\"clear\",\"storeOp\":\"store\"}", frame_group, top_group, layer)
     }
-    fill(pipeline(alone, "$screen,${fragment_part(shader, "sky_fs", HDR)}"), paints(sky), frame_group, 0, 0)
-    fill(pipeline(alone, "$screen,${fragment_part(shader, "ambient_fs", HDR)}"), paints(ambient), frame_group, 0, 0)
+    fill("bake", pipeline(alone, "$screen,${fragment_part(shader, "sky_fs", HDR)}"), paints(sky), frame_group, 0, 0)
+    fill("bake", pipeline(alone, "$screen,${fragment_part(shader, "ambient_fs", HDR)}"), paints(ambient), frame_group, 0, 0)
     let sky_group = create("createBindGroup", "{\"layout\":{\"ref\":$post_layout},\"entries\":[${holds(0, sky)},${holds(1, sky)},${holds(2, smooth)}]}")
-    fill(pipeline(with_post, "$screen,${fragment_part(shader, "soft_sky_fs", HDR)}"), paints(soft_sky), frame_group, sky_group, 0)
+    fill("bake", pipeline(with_post, "$screen,${fragment_part(shader, "soft_sky_fs", HDR)}"), paints(soft_sky), frame_group, sky_group, 0)
 
     Resources {
         pipelines: Pipelines {
@@ -209,16 +243,14 @@ fn create_resources(vertices: [f32], trees: [f32], cars: [f32], first_frame: [f3
             trees: pipeline(with_baked, "${vertex_part(shader, "tree_vs", each_tree)},${fragment_part(shader, "tree_fs", HDR)},$solid,\"alphaToCoverageEnabled\":true}")
             cars: pipeline(with_baked, "${vertex_part(shader, "car_vs", each_tree)},${fragment_part(shader, "car_fs", HDR)},$solid}")
             backdrop: pipeline(with_baked, "${vertex_part(shader, "backdrop_vs", "")},${fragment_part(shader, "backdrop_fs", HDR)},\"depthStencil\":{\"format\":\"depth32float\",\"depthWriteEnabled\":false,\"depthCompare\":\"greater-equal\"},\"multisample\":{\"count\":4}")
+            shrink: pipeline(with_post, "$screen,${fragment_part(shader, "shrink_fs", HDR)}")
             bloom: pipeline(with_post, "$screen,${fragment_part(shader, "bloom_fs", HDR)}")
             present: pipeline(with_post, "$screen,${fragment_part(shader, "present_fs", "{\"format\":\"bgra8unorm\"}")}")
         }
         targets: NO_TARGETS
         vertices: city
-        vertex_count: city_count
         trees: buffer(trees, VERTEX_USAGE)
-        tree_count: (trees.len() / 4).to_u32()
         cars: buffer(cars, VERTEX_USAGE)
-        car_count: (cars.len() / 4).to_u32()
         frame
         frame_group
         far_view
@@ -231,65 +263,103 @@ fn create_resources(vertices: [f32], trees: [f32], cars: [f32], first_frame: [f3
 
 /// For before there is a device, and for tests.
 const NO_GPU: Resources = Resources {
-    pipelines: Pipelines { far_shadow: 0, near_shadow: 0, tree_far: 0, tree_near: 0, scene: 0, trees: 0, cars: 0, backdrop: 0, bloom: 0, present: 0 }
+    pipelines: Pipelines { far_shadow: 0, near_shadow: 0, tree_far: 0, tree_near: 0, scene: 0, trees: 0, cars: 0, backdrop: 0, shrink: 0, bloom: 0, present: 0 }
     targets: NO_TARGETS
-    vertices: 0, vertex_count: 0, trees: 0, tree_count: 0, cars: 0, car_count: 0, frame: 0, frame_group: 0, far_view: 0, near_view: 0, baked_group: 0, post_layout: 0, smooth: 0
+    vertices: 0, trees: 0, cars: 0, frame: 0, frame_group: 0, far_view: 0, near_view: 0, baked_group: 0, post_layout: 0, smooth: 0
 }
 
-const NO_TARGETS: Targets = Targets { color: 0, color_view: 0, depth: 0, depth_view: 0, light: 0, light_view: 0, bloom: 0, bloom_view: 0, bloom_group: 0, present_group: 0 }
+const NO_TARGETS: Targets = Targets { color: 0, color_view: 0, depth: 0, depth_view: 0, light: 0, light_view: 0, small: 0, small_view: 0, shrink_group: 0, bloom: 0, bloom_view: 0, bloom_group: 0, present_group: 0 }
 
 fn create_targets(r: Resources, width: u32, height: u32) -> Targets needs { Gpu } {
     let color = texture(width, height, "rgba16float", 4, 16)
     let depth = texture(width, height, "depth32float", 4, 16)
     let light = texture(width, height, "rgba16float", 1, 20)
+    let small = texture(width / 8 + 1, height / 8 + 1, "rgba16float", 1, 20)
     let bloom = texture(width / 8 + 1, height / 8 + 1, "rgba16float", 1, 20)
     let light_view = Gpu.view(light)
+    let small_view = Gpu.view(small)
     let bloom_view = Gpu.view(bloom)
-    let sky = r.smooth
+    let smooth = r.smooth
     Targets {
-        color, color_view: Gpu.view(color), depth, depth_view: Gpu.view(depth), light, light_view, bloom, bloom_view
-        // The blur reads only the first of its two pictures.
-        bloom_group: create("createBindGroup", "{\"layout\":{\"ref\":${r.post_layout}},\"entries\":[${holds(0, light_view)},${holds(1, light_view)},${holds(2, sky)}]}")
-        present_group: create("createBindGroup", "{\"layout\":{\"ref\":${r.post_layout}},\"entries\":[${holds(0, light_view)},${holds(1, bloom_view)},${holds(2, sky)}]}")
+        color, color_view: Gpu.view(color), depth, depth_view: Gpu.view(depth), light, light_view, small, small_view, bloom, bloom_view
+        // These two read only the first of their two pictures.
+        shrink_group: create("createBindGroup", "{\"layout\":{\"ref\":${r.post_layout}},\"entries\":[${holds(0, light_view)},${holds(1, light_view)},${holds(2, smooth)}]}")
+        bloom_group: create("createBindGroup", "{\"layout\":{\"ref\":${r.post_layout}},\"entries\":[${holds(0, small_view)},${holds(1, small_view)},${holds(2, smooth)}]}")
+        present_group: create("createBindGroup", "{\"layout\":{\"ref\":${r.post_layout}},\"entries\":[${holds(0, light_view)},${holds(1, bloom_view)},${holds(2, smooth)}]}")
     }
 }
 
-fn cast_shadows(r: Resources, view: u32, city: u32, trees: u32) needs { Gpu } {
-    begin("", deepens(view, 1))
+/// The matrices a frame is drawn with.
+@derive(Copy)
+struct Views {
+    eye: math.Vec3
+    camera: math.Mat4
+    far_light: math.Mat4
+    near_light: math.Mat4
+}
+
+fn cast_shadows(r: Resources, view: u32, city: u32, trees: u32, tiles: [Tile], seen: [(u32, f32)]) needs { Gpu } {
+    begin("shadows", "", deepens(view, 1))
     Gpu.set_bind_group(0, r.frame_group)
     Gpu.set_pipeline(city)
-    Gpu.set_vertex_buffer(0, r.vertices)
-    Gpu.draw(r.vertex_count, 1, 0, 0)
+    draw_city(r, tiles, seen)
     Gpu.set_pipeline(trees)
     Gpu.set_vertex_buffer(0, r.trees)
-    Gpu.draw(TREE_CORNERS, r.tree_count, 0, 0)
+    for (i, _) in seen {
+        let t = tiles[i.to_u64()]
+        if t.trees > 0 { Gpu.draw(TREE_CORNERS, t.trees, 0, t.first_tree) }
+    }
     Gpu.end_pass()
 }
 
+/// Draw the tiles in view, nearest first. Far ones go without their small things.
+fn draw_city(r: Resources, tiles: [Tile], seen: [(u32, f32)]) needs { Gpu } {
+    Gpu.set_vertex_buffer(0, r.vertices)
+    for (i, far) in seen {
+        let t = tiles[i.to_u64()]
+        let count = t.count + (if far < FINE_REACH { t.fine } else { 0 })
+        if count > 0 { Gpu.draw(count, 1, t.first, 0) }
+    }
+}
+
 /// Draw a frame. The sun and the city hold still, so each shadow map lasts until it is moved.
-fn render(r: Resources, frame: [f32], far_shadows: bool, near_shadows: bool) needs { Gpu } {
-    Gpu.write(r.frame, frame)
-    if far_shadows { cast_shadows(r, r.far_view, r.pipelines.far_shadow, r.pipelines.tree_far) }
-    if near_shadows { cast_shadows(r, r.near_view, r.pipelines.near_shadow, r.pipelines.tree_near) }
+fn render(r: Resources, frame: [f32], tiles: [Tile], views: Views, far_shadows: bool, near_shadows: bool) needs { Gpu } {
+    Gpu.write(r.frame, 0, frame)
+    if far_shadows { cast_shadows(r, r.far_view, r.pipelines.far_shadow, r.pipelines.tree_far, tiles, visible(tiles, sides_of(views.far_light), views.eye)) }
+    if near_shadows { cast_shadows(r, r.near_view, r.pipelines.near_shadow, r.pipelines.tree_near, tiles, visible(tiles, sides_of(views.near_light), views.eye)) }
 
     let t = r.targets
-    begin("{\"view\":{\"ref\":${t.color_view}},\"resolveTarget\":{\"ref\":${t.light_view}},\"loadOp\":\"clear\",\"storeOp\":\"discard\"}", "{\"view\":{\"ref\":${t.depth_view}},\"depthClearValue\":0,\"depthLoadOp\":\"clear\",\"depthStoreOp\":\"discard\"}")
+    begin("scene", "{\"view\":{\"ref\":${t.color_view}},\"resolveTarget\":{\"ref\":${t.light_view}},\"loadOp\":\"clear\",\"storeOp\":\"discard\"}", "{\"view\":{\"ref\":${t.depth_view}},\"depthClearValue\":0,\"depthLoadOp\":\"clear\",\"depthStoreOp\":\"discard\"}")
     Gpu.set_bind_group(0, r.frame_group)
     Gpu.set_bind_group(1, r.baked_group)
+    let seen = visible(tiles, sides_of(views.camera), views.eye)
     Gpu.set_pipeline(r.pipelines.scene)
-    Gpu.set_vertex_buffer(0, r.vertices)
-    Gpu.draw(r.vertex_count, 1, 0, 0)
-    Gpu.set_pipeline(r.pipelines.trees)
-    Gpu.set_vertex_buffer(0, r.trees)
-    Gpu.draw(TREE_CORNERS, r.tree_count, 0, 0)
+    draw_city(r, tiles, seen)
     Gpu.set_pipeline(r.pipelines.cars)
     Gpu.set_vertex_buffer(0, r.cars)
-    Gpu.draw(CAR_CORNERS, r.car_count, 0, 0)
+    for (i, far) in seen {
+        let t = tiles[i.to_u64()]
+        if t.cars > 0 && far < FINE_REACH { Gpu.draw(CAR_CORNERS, t.cars, 0, t.first_car) }
+    }
+    Gpu.set_pipeline(r.pipelines.trees)
+    Gpu.set_vertex_buffer(0, r.trees)
+    for (i, far) in seen {
+        let t = tiles[i.to_u64()]
+        if t.trees == 0 { continue }
+        if far < TREE_MIDDLE {
+            Gpu.draw(TREE_CORNERS, t.trees, 0, t.first_tree)
+        } else if far < TREE_FAR {
+            Gpu.draw(MIDDLE_TREE_CORNERS, t.trees, TREE_CORNERS, t.first_tree)
+        } else {
+            Gpu.draw(FAR_TREE_CORNERS, t.trees, TREE_CORNERS + MIDDLE_TREE_CORNERS, t.first_tree)
+        }
+    }
     Gpu.set_pipeline(r.pipelines.backdrop)
     Gpu.draw(3, 1, 0, 0)
     Gpu.end_pass()
 
-    fill(r.pipelines.bloom, paints(t.bloom_view), r.frame_group, t.bloom_group, 0)
-    fill(r.pipelines.present, paints(0), r.frame_group, t.present_group, 0)
+    fill("bloom", r.pipelines.shrink, paints(t.small_view), r.frame_group, t.shrink_group, 0)
+    fill("blur", r.pipelines.bloom, paints(t.bloom_view), r.frame_group, t.bloom_group, 0)
+    fill("present", r.pipelines.present, paints(0), r.frame_group, t.present_group, 0)
     Gpu.submit()
 }
