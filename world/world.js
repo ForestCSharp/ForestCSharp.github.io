@@ -1,0 +1,392 @@
+// The browser half of the world. Blood (world.wasm) owns the scene, camera and every draw.
+// This file lends it WebGPU and passes input along.
+// The map in city.bin.gz comes from data/build_city.py.
+
+const PLACES = ["blog", "resume", "about"]; // Hancock, Sears, St. Regis: the order of PLACES in landmarks.blood.
+
+const canvas = document.querySelector("#world");
+const labels = PLACES.map((name) => document.querySelector(`[data-place="${name}"]`));
+const popup = document.querySelector("#page");
+const still = matchMedia("(prefers-reduced-motion: reduce)");
+
+async function start() {
+	const adapter = await navigator.gpu?.requestAdapter();
+	if (!adapter) {
+		throw new Error("WebGPU is not available.");
+	}
+	const timed = adapter.features.has("timestamp-query");
+	const device = await adapter.requestDevice({ requiredFeatures: timed ? ["timestamp-query"] : [] });
+	device.lost.then(showFallback);
+	device.addEventListener("uncapturederror", (event) => console.error(event.error.message));
+
+	const context = canvas.getContext("webgpu");
+	context.configure({ device, format: "bgra8unorm", alphaMode: "opaque" });
+
+	const handles = [null]; // Handle 0 is the canvas, filled in as each frame needs it.
+	const stats = createStats(device, timed);
+	let encoder = null;
+	let pass = null;
+
+	let wasm;
+	const text = (at, length) => new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, at, length));
+	const describe = (at, length) =>
+		JSON.parse(text(at, length), (_, value) => (value && typeof value === "object" && "ref" in value ? handles[value.ref] : value));
+
+	const map = fetch("/world/city.bin.gz").then((response) => {
+		if (!response.ok) {
+			throw new Error(`The map request failed with ${response.status}.`);
+		}
+		return new Response(response.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+	});
+	const { instance } = await WebAssembly.instantiateStreaming(fetch("/world/world.wasm"), {
+		env: {
+			gpu_create: (kind, kindLength, at, length) => handles.push(device[text(kind, kindLength)](describe(at, length))) - 1,
+			gpu_view: (texture) => handles.push(handles[texture].createView()) - 1,
+			gpu_destroy(handle) {
+				handles[handle].destroy?.(); // Views have nothing to destroy.
+				handles[handle] = null;
+			},
+			gpu_write: (buffer, at, length) => device.queue.writeBuffer(handles[buffer], 0, wasm.memory.buffer, at, length * 4),
+			gpu_begin_pass(at, length) {
+				encoder ??= device.createCommandEncoder();
+				handles[0] = context.getCurrentTexture().createView();
+				pass = encoder.beginRenderPass({ ...describe(at, length), ...stats.pass() });
+			},
+			gpu_set_pipeline: (pipeline) => pass.setPipeline(handles[pipeline]),
+			gpu_set_bind_group: (slot, group) => pass.setBindGroup(slot, handles[group]),
+			gpu_set_vertex_buffer: (slot, buffer) => pass.setVertexBuffer(slot, handles[buffer]),
+			gpu_draw: (vertices, instances, firstVertex, firstInstance) => {
+				pass.draw(vertices, instances, firstVertex, firstInstance);
+				stats.draw((vertices * instances) / 3);
+			},
+			gpu_end_pass: () => pass.end(),
+			gpu_submit() {
+				stats.resolve(encoder);
+				device.queue.submit([encoder.finish()]);
+				encoder = null;
+				stats.read();
+			},
+			page_label(place, x, y, visible) {
+				labels[place].hidden = !visible || x < 0 || x > 1;
+				// Stay above the tower, but keep the whole label on screen.
+				labels[place].style.translate = `clamp(8px, ${x * canvas.clientWidth}px - 50%, 100vw - 100% - 8px) calc(${y * canvas.clientHeight}px - 100%)`;
+			},
+			page_open: (place) => openPage(labels[place].href),
+		},
+	});
+	wasm = instance.exports;
+	wasm.__wasm_call_ctors?.();
+
+	const allocate = (bytes) => {
+		const at = wasm.blood_alloc(bytes, 16) >>> 0;
+		if (!at) {
+			throw new Error("Could not allocate the world.");
+		}
+		return at;
+	};
+	const city = new Uint8Array(await map);
+	const world = allocate(wasm.world_size());
+	const grid = [allocate(wasm.world_grid_len() * 4), wasm.world_grid_len()]; // A slice: address and length.
+	const cityAt = allocate(city.length);
+	new Uint8Array(wasm.memory.buffer).set(city, cityAt);
+	wasm.world_init(world, ...grid, cityAt, city.length / 2);
+	wasm.blood_free(cityAt, city.length);
+
+	const travel = (place) => (still.matches ? openPage(labels[place].href) : wasm.world_travel(world, ...grid, place));
+	const keys = listen(wasm, world, grid, travel);
+
+	const limit = device.limits.maxTextureDimension2D;
+	new ResizeObserver(() => {
+		const scale = Math.min(devicePixelRatio, 2);
+		canvas.width = Math.min(Math.round(canvas.clientWidth * scale), limit);
+		canvas.height = Math.min(Math.round(canvas.clientHeight * scale), limit);
+		wasm.world_resize(world, canvas.width, canvas.height);
+	}).observe(canvas);
+
+	let last = performance.now();
+	requestAnimationFrame(function draw(now) {
+		const held = (...codes) => Number(!popup.open && codes.some((code) => keys.has(code)));
+		const began = performance.now();
+		wasm.world_frame(
+			world,
+			...grid,
+			(now - last) / 1000,
+			still.matches ? 0 : 1,
+			held("KeyW", "ArrowUp") - held("KeyS", "ArrowDown"),
+			held("KeyD", "ArrowRight") - held("KeyA", "ArrowLeft"),
+			held("KeyE", "Space") - held("KeyQ"),
+			held("ShiftLeft", "ShiftRight") ? 4 : 1,
+		);
+		stats.frame(now - last, performance.now() - began, wasm.memory.buffer.byteLength);
+		last = now;
+		requestAnimationFrame(draw);
+	});
+	document.body.classList.add("is-live");
+}
+
+/** The panel that ` shows and hides. It measures nothing while hidden. */
+function createStats(device, timed) {
+	const panel = document.querySelector("#stats");
+	const passes = 8; // A frame has 3, or 4 when the nearby shadows move.
+	const queries = timed && device.createQuerySet({ type: "timestamp", count: passes * 2 });
+	const resolved = timed && device.createBuffer({ size: passes * 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+	const readable = timed && device.createBuffer({ size: passes * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+	let shown = false;
+	let used = 0;
+	let copied = 0;
+	let draws = 0;
+	let triangles = 0;
+	let frames = [];
+	let cpu = [];
+	let gpu = [];
+	let since = 0;
+
+	addEventListener("keydown", (event) => {
+		if (event.code === "Backquote" && !event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey) {
+			shown = panel.togglePopover();
+			panel.textContent = "Measuring…";
+			[frames, cpu, gpu, since] = [[], [], [], performance.now()];
+		}
+	});
+
+	const mean = (list) => list.reduce((sum, value) => sum + value, 0) / list.length;
+	return {
+		pass() {
+			if (!timed || !shown || used === passes) {
+				return {};
+			}
+			const at = used++ * 2;
+			return { timestampWrites: { querySet: queries, beginningOfPassWriteIndex: at, endOfPassWriteIndex: at + 1 } };
+		},
+		draw(count) {
+			draws++;
+			triangles += count;
+		},
+		resolve(encoder) {
+			// Skip frames while the last reading is still on its way back.
+			if (used && readable.mapState === "unmapped") {
+				encoder.resolveQuerySet(queries, 0, used * 2, resolved, 0);
+				encoder.copyBufferToBuffer(resolved, 0, readable, 0, used * 16);
+				copied = used;
+			}
+			used = 0;
+		},
+		async read() {
+			if (!copied) {
+				return;
+			}
+			const count = copied * 2;
+			copied = 0;
+			await readable.mapAsync(GPUMapMode.READ);
+			const times = new BigUint64Array(readable.getMappedRange(0, count * 8)).slice();
+			readable.unmap();
+			// Passes can overlap, so take the whole span and not their sum.
+			const starts = times.filter((_, i) => i % 2 === 0).sort();
+			const ends = times.filter((_, i) => i % 2 === 1).sort();
+			gpu.push(Number(ends.at(-1) - starts[0]) / 1e6);
+		},
+		frame(elapsed, busy, memory) {
+			if (shown) {
+				frames.push(elapsed);
+				cpu.push(busy);
+				if (performance.now() - since > 500) {
+					panel.textContent = [
+						`${(1000 / mean(frames)).toFixed(0)} fps`,
+						`frame  ${mean(frames).toFixed(1)} ms, worst ${Math.max(...frames).toFixed(1)}`,
+						`cpu    ${mean(cpu).toFixed(1)} ms`,
+						`gpu    ${gpu.length ? `${mean(gpu).toFixed(1)} ms` : "not available"}`,
+						`draws  ${draws}`,
+						`tris   ${(triangles / 1e6).toFixed(2)} M`,
+						`size   ${canvas.width} × ${canvas.height}`,
+						`wasm   ${(memory / 2 ** 20).toFixed(0)} MB`,
+					].join("\n");
+					[frames, cpu, gpu, since] = [[], [], [], performance.now()];
+				}
+			}
+			draws = 0;
+			triangles = 0;
+		},
+	};
+}
+
+/** Wire up pointer, label and keyboard input. Returns the set of held keys. */
+function listen(wasm, world, grid, travel) {
+	const at = (event) => [event.clientX / canvas.clientWidth, event.clientY / canvas.clientHeight];
+	let drag = null;
+
+	canvas.addEventListener("pointerdown", (event) => {
+		if (!event.isPrimary || event.button !== 0) {
+			return;
+		}
+		drag = { x: event.clientX, y: event.clientY, moved: 0 };
+		canvas.setPointerCapture(event.pointerId);
+	});
+	canvas.addEventListener("pointermove", (event) => {
+		if (!event.isPrimary) {
+			return;
+		}
+		if (!drag) {
+			canvas.style.cursor = wasm.world_hover(world, ...grid, ...at(event)) < 0 ? "" : "pointer";
+			return;
+		}
+		const x = event.clientX - drag.x;
+		const y = event.clientY - drag.y;
+		drag = { x: event.clientX, y: event.clientY, moved: drag.moved + Math.hypot(x, y) };
+		wasm.world_look(world, x / canvas.clientWidth, y / canvas.clientHeight);
+	});
+	canvas.addEventListener("pointerup", (event) => {
+		if (drag && drag.moved < 6) {
+			const place = wasm.world_hover(world, ...grid, ...at(event));
+			if (place >= 0) {
+				travel(place);
+			}
+		}
+		drag = null;
+	});
+	canvas.addEventListener("pointercancel", () => (drag = null));
+
+	// Scroll, or pinch on a trackpad or a touch screen, to fly forwards and back.
+	canvas.addEventListener(
+		"wheel",
+		(event) => {
+			event.preventDefault();
+			const pixels = event.deltaY * (event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : 1);
+			wasm.world_push(world, -pixels * (event.ctrlKey ? 5 : 0.7));
+		},
+		{ passive: false },
+	);
+	let spread = 0;
+	const fingers = (event) => {
+		const [a, b] = event.touches;
+		const now = b ? Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) : 0;
+		if (now && spread) {
+			drag = null;
+			wasm.world_push(world, (now - spread) * 3);
+		}
+		spread = now;
+	};
+	for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
+		canvas.addEventListener(type, fingers, { passive: true });
+	}
+
+	const onClick = (link, action) =>
+		link.addEventListener("click", (event) => {
+			// Leave "open in a new tab" to the browser.
+			if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+				return;
+			}
+			event.preventDefault();
+			action();
+		});
+	labels.forEach((label, place) => onClick(label, () => travel(place)));
+
+	const highlight = (place) => wasm.world_highlight(world, place);
+	canvas.addEventListener("pointerleave", () => highlight(-1));
+	labels.forEach((label, place) => {
+		for (const link of [label, document.querySelector(`header nav a[href="${label.getAttribute("href")}"]`)]) {
+			link.addEventListener("pointerenter", () => highlight(place));
+			link.addEventListener("pointerleave", () => highlight(-1));
+			// Only for keyboards: closing the popup also puts focus back on the link.
+			link.addEventListener("focus", () => link.matches(":focus-visible") && highlight(place));
+			link.addEventListener("blur", () => highlight(-1));
+		}
+	});
+	for (const link of document.querySelectorAll('header nav a[href^="/"]')) {
+		onClick(link, () => openPage(link.href));
+	}
+
+	popup.addEventListener("click", (event) => {
+		// Only the backdrop and the button are outside the frame.
+		if (event.target === popup || event.target.closest("button")) {
+			popup.close();
+		}
+	});
+	popup.addEventListener("close", () => {
+		popup.querySelector("iframe").remove();
+		keys.clear();
+		if (history.state?.popup) {
+			history.back();
+		}
+	});
+	addEventListener("popstate", () => popup.close());
+
+	const keys = new Set();
+	addEventListener("keydown", (event) => {
+		if (!event.metaKey && !event.ctrlKey && !event.altKey) {
+			keys.add(event.code);
+		}
+	});
+	addEventListener("keyup", (event) => keys.delete(event.code));
+	addEventListener("blur", () => keys.clear());
+	return keys;
+}
+
+/** Show a page over the world. The browser's Back button closes it. */
+function openPage(href) {
+	if (popup.open) {
+		return;
+	}
+	// A new frame each time, because changing `src` would add a history entry.
+	const frame = document.createElement("iframe");
+	frame.title = "Page";
+	frame.name = "page-frame"; // The links in the popup's bar open here.
+	frame.addEventListener("load", () => {
+		for (const link of popup.querySelectorAll("nav a")) {
+			// A blog post counts as part of the blog.
+			const here = frame.contentWindow.location.pathname.split("/")[1] === link.pathname.split("/")[1];
+			link.toggleAttribute("aria-current", here);
+		}
+		const show = () => frame.classList.add("is-loaded");
+		if (frame.contentDocument.querySelector('link[href*="markdeep_theme"]')) {
+			const style = document.createElement("link");
+			style.rel = "stylesheet";
+			style.href = "/world/page.css";
+			style.addEventListener("load", show);
+			style.addEventListener("error", show);
+			frame.contentDocument.head.append(style);
+		} else {
+			show(); // The print version of the resume keeps its own look.
+		}
+		// Hide the next page until it is styled too.
+		frame.contentWindow.addEventListener("pagehide", () => frame.classList.remove("is-loaded"));
+		frame.contentWindow.addEventListener("keydown", (event) => {
+			if (event.key === "Escape") {
+				popup.close();
+			} else if (event.code === "Backquote" && !event.target.closest("input, textarea")) {
+				dispatchEvent(new KeyboardEvent("keydown", event)); // For the stats.
+			}
+		});
+		frame.contentDocument.addEventListener("click", (event) => {
+			const link = event.target.closest("a[href]");
+			if (!link) {
+				return;
+			}
+			if (link.origin === location.origin && ["/", "/index.html"].includes(link.pathname)) {
+				event.preventDefault(); // The world is already here, behind the popup.
+				popup.close();
+			} else if (link.protocol.startsWith("http") && link.origin !== location.origin) {
+				link.target = "_blank"; // Other sites refuse to load in a frame.
+				link.rel = "noopener";
+			}
+		});
+	});
+	frame.src = href;
+	popup.append(frame);
+	history.pushState({ popup: true }, "");
+	popup.showModal();
+	// The newest thing in the browser's top layer is drawn last, so put the stats back over the popup.
+	const stats = document.querySelector("#stats");
+	if (stats.matches(":popover-open")) {
+		stats.hidePopover();
+		stats.showPopover();
+	}
+}
+
+function showFallback(reason) {
+	console.error(reason);
+	document.body.classList.remove("is-live");
+	popup.close();
+	document.querySelector("#fallback").hidden = false;
+}
+
+start().catch(showFallback);

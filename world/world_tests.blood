@@ -1,0 +1,126 @@
+namespace world
+
+fn read_city() -> Vec<u16> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("city.bin")?
+    let words: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
+    for i in 0..bytes.len() / 2 { words.push(bytes[2 * i].to_u16() | (bytes[2 * i + 1].to_u16() << 8)) }
+    words
+}
+
+fn empty_grid() -> Vec<f32> { Vec.filled(GRID_WIDTH * GRID_DEPTH, 0.0f32) }
+
+/// A repeatable number in 0..1.
+fn chance(seed: u64, i: u64) -> f32 {
+    (std.rand.splitmix_word(seed, i) % 65536).to_f32() / 65536.0
+}
+
+test "real buildings stand where they should, as tall as they should" {
+    provide { std.sys.Host } {
+        let city = read_city()?
+        let grid = empty_grid()
+        let m = build_city(city, mut grid)
+        let count = city[0].to_u32() + city[1].to_u32() * 65536
+        assert m.vertices() > count && m.vertices() < count + ADDED.to_u32()
+        // Sears, Hancock's masts, St. Regis, Aon, Trump's spire, the Board of Trade, and open water.
+        let expected: [(f32, f32, f32); 7] = [
+            (-912.0, 681.0, 527.0), (157.7, -1536.0, 457.0), (601.0, -252.0, 363.0), (285.0, -31.0, 346.0),
+            (-119.0, -442.0, 423.0), (-604.0, 814.0, 184.0), (2500.0, 0.0, -3.0),
+        ]
+        for (x, z, height) in expected {
+            let found = height_near(grid, x, z) - STREET_LEVEL
+            assert std.f32.abs(found - height) < 6.0
+        }
+        // Grant Park is full of trees and has no buildings to speak of.
+        let trees: u64 = 0
+        for row in 0..50u64 {
+            for col in 0..30u64 {
+                let h = height_at(grid, 150.0f32 + col.to_f32() * CELL, 900.0f32 + row.to_f32() * CELL) - STREET_LEVEL
+                if h > 5.0 && h < 15.0 { trees += 1 }
+            }
+        }
+        assert trees > 150
+    }
+}
+
+test "every label is on screen at the start, in landscape and portrait" {
+    for aspect in [2.2f32, 1.6, 1.0, 0.46] {
+        let w = start_view(NO_GPU)
+        w.aspect = aspect
+        for p in PLACES {
+            let .Some(at) = w.project(label_point(p)) else { assert false; return }
+            assert at.x > 0.12 && at.x < 0.88
+            assert at.y > 0.1 && at.y < 0.6
+        }
+    }
+}
+
+test "a drag turns the view the way it goes, so the scene slides the other way" {
+    let w = start_view(NO_GPU)
+    let target = label_point(PLACES[REGIS_PLACE])
+    let .Some(before) = w.project(target) else { assert false; return }
+    look(mut w, 0.1, 0.05)
+    let .Some(after) = w.project(target) else { assert false; return }
+    assert std.f32.abs(after.x - before.x + 0.1) < 0.02
+    assert std.f32.abs(after.y - before.y + 0.05) < 0.02
+}
+
+test "each landmark can be picked from the start, but not through another tower" {
+    provide { std.sys.Host } {
+        let grid = empty_grid()
+        let _ = build_city(read_city()?, mut grid)
+        let w = start_view(NO_GPU)
+        for i in 0..3u64 {
+            let p = PLACES[i]
+            let .Some(at) = w.project(v3(p.x, p.height * 0.9, p.z)) else { assert false; return }
+            assert w.pick(grid, at.x, at.y) == i.to_i32()
+        }
+        assert w.pick(grid, 0.5, 0.05) == -1
+        // The Loop hides the foot of the Sears Tower from the lake.
+        let sears = PLACES[SEARS_PLACE]
+        let .Some(foot) = w.project(v3(sears.x, 20.0, sears.z)) else { assert false; return }
+        assert w.pick(grid, foot.x, foot.y) != SEARS_PLACE.to_i32()
+    }
+}
+
+test "free flight never enters a building, and flights to landmarks go round them" {
+    provide { std.sys.Host } {
+        let grid = empty_grid()
+        let _ = build_city(read_city()?, mut grid)
+        for p in PLACES {
+            let (eye, _, _) = arrival(p)
+            assert is_clear(grid, eye)
+        }
+        let over: u64 = 0
+        for run in 0..300u64 {
+            let w = start_view(NO_GPU)
+            w.eye = v3(1500.0f32 - 2500.0 * chance(1, run), 700.0, 1500.0f32 - 3500.0 * chance(2, run))
+            w.pitch = -0.5
+            for i in 0..400u64 {
+                w.yaw += (chance(500 + run, i) - 0.5) * 0.6
+                w.pitch = std.f32.clamp(w.pitch + (chance(900 + run, i) - 0.52) * 0.3, -1.2, 0.6)
+                w.move_by(grid, 0.05, 1.0, 0.0, 0.0, 3.0)
+                assert is_clear(grid, w.eye)
+            }
+            for place in 0..3u32 {
+                let f = w
+                f.fly(grid, place)
+                if f.flight.cruise > 0.0 { over += 1 }
+                let arrivals: u64 = 0
+                while f.flight.length > 0.0 {
+                    if f.fly_on(0.016) is .Some(at) {
+                        assert at == place
+                        arrivals += 1
+                    }
+                    assert f.eye.y > height_at(grid, f.eye.x, f.eye.z)
+                }
+                assert arrivals == 1
+            }
+        }
+        // Both kinds of flight were tried.
+        assert over > 0 && over < 900
+    }
+}
+
+test "the frame matches the shader's uniform block" {
+    assert start_view(NO_GPU).frame_data().len() == FRAME_FLOATS
+}

@@ -1,32 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Forest Sharp</title>
+	<meta name="description" content="Forest Sharp, rendering engineer and tools programmer in Chicago.">
+	<link rel="stylesheet" href="/world/world.css">
+	<link rel="icon" href="data:,">
+	<link rel="preload" href="/world/world.wasm" as="fetch" type="application/wasm" crossorigin>
+	<link rel="preload" href="/world/city.bin.gz" as="fetch" crossorigin>
+	<script type="module" src="/world/world.js"></script>
+</head>
+<body>
+	<pre id="stats" popover="manual"></pre>
+	<canvas id="world" aria-hidden="true"></canvas>
 
-<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<link rel="stylesheet" href="/shared/markdeep_theme.css?v=hermes-20260826b">
-<link rel="stylesheet" href="/shared/hljs-darkmoss.css">
-<script src="/shared/local-labs.js"></script>
+	<header>
+		<div>
+			<h1>Forest Sharp</h1>
+			<p>Rendering engineer and tools programmer, Chicago</p>
+		</div>
+		<nav aria-label="Primary navigation">
+			<a href="/blog/blog.md.html">Blog</a>
+			<a href="/about/about.md.html">About</a>
+			<a href="/resume/resume.md.html">Resume</a>
+			<a href="https://github.com/ForestCSharp">GitHub</a>
+			<a href="https://www.linkedin.com/in/forest-sharp/">LinkedIn</a>
+		</nav>
+	</header>
 
-(insert shared/header.md.html here)
+	<!-- The navigation above already offers these links to keyboards and screen readers. -->
+	<div aria-hidden="true">
+		<a class="label" data-place="blog" tabindex="-1" href="/blog/blog.md.html">Blog <small>John Hancock</small></a>
+		<a class="label" data-place="about" tabindex="-1" href="/about/about.md.html">About <small>St. Regis</small></a>
+		<a class="label" data-place="resume" tabindex="-1" href="/resume/resume.md.html">Resume <small>Sears Tower</small></a>
+	</div>
 
-<section class="home-hero">
-    <div class="home-copy">
-        <p class="home-eyebrow">Rendering engineer &bull; Tools programmer &bull; Chicago</p>
-        <div class="home-title">
-            <span>Forest Sharp</span>
-        </div>
-        <p class="home-intro">Hello! I'm Forest. I've been working as a programmer in the games industry since 2016. I'm currently working as a rendering engineer for Psyonix. My areas of interest include tools and graphics programming.</p>
-        <div class="home-actions">
-            <a href="mailto:forestcollinssharp&#64;gmail.com">Email</a>
-            <a href="https://github.com/ForestCSharp">GitHub</a>
-            <a href="https://www.linkedin.com/in/forest-sharp/">LinkedIn</a>
-        </div>
-    </div>
-</section>
+	<p class="hint">
+		<span class="mouse-only">Drag to look, scroll or WASD to fly, Q and E for down and up, Shift for speed</span>
+		<span class="touch-only">Drag to look, pinch to fly, tap a tower to visit</span>
+		<small>Map data &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>, <a href="https://overturemaps.org">Overture Maps</a>, City of Chicago</small>
+	</p>
 
-(insert blog/blog_home.md.html here)
+	<dialog id="page" aria-label="Page">
+		<div class="bar">
+			<nav aria-label="Sections">
+				<a target="page-frame" href="/blog/blog.md.html">Blog</a>
+				<a target="page-frame" href="/about/about.md.html">About</a>
+				<a target="page-frame" href="/resume/resume.md.html">Resume</a>
+			</nav>
+			<button type="button">Close</button>
+		</div>
+	</dialog>
 
-<section class="post-list" id="local-labs" hidden>
-    <p class="section-kicker">Local preview</p>
-    <div class="post-list-title">Interactive Labs</div>
-    <div class="post-grid local-lab-grid" data-local-lab-grid></div>
-</section>
-
-<!-- Markdeep: --><style class="fallback">body{visibility:hidden;white-space:pre;font-family:monospace}</style><script src="markdeep.min.js" charset="utf-8"></script><script>window.alreadyProcessedMarkdeep||(document.body.style.visibility="visible")</script>
+	<p id="fallback" hidden>This page is a 3D model of Chicago that needs WebGPU, which this browser doesn't offer. Everything is still in the links above, and on the <a href="/classic.md.html">classic home page</a>.</p>
+	<noscript><p>This page is a 3D model of Chicago that needs JavaScript and WebGPU. The links above work without it.</p></noscript>
+</body>
+</html>

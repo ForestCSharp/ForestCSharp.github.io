@@ -1,0 +1,82 @@
+namespace world
+
+const VERTEX_FLOATS: u64 = 6
+
+// How the shader draws a surface. data/build_city.py writes the same numbers.
+const WATER: u32 = 0
+const GROUND: u32 = 1
+const PLAIN: u32 = 4
+const REGIS: u32 = 7
+const HANCOCK: u32 = 6
+
+/// Triangles of position, paint, metres along the wall and the height
+/// of its top, which place the windows and the cornice.
+/// The shader works out normals.
+struct Mesh {
+    data: Vec<f32>
+    /// Four floats a tree: x, z, size and a number in 0..1 of its own.
+    trees: Vec<f32>
+    /// Four floats a car: x, z, heading and a number in 0..1 of its own.
+    cars: Vec<f32>
+}
+
+/// Style, RGB555 colour and a 6-bit seed in one whole number, which an f32 holds exactly.
+fn paint(style: u32, color: u32, seed: u32) -> f32 {
+    ((style << 21) | (color << 6) | (seed & 63)).to_f32()
+}
+
+fn rgb(hex: u32) -> u32 {
+    ((hex >> 19) & 31) << 10 | ((hex >> 11) & 31) << 5 | ((hex >> 3) & 31)
+}
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+fn Mesh.vertices(m: Mesh) -> u32 { (m.data.len() / VERTEX_FLOATS).to_u32() }
+
+fn Mesh.corner(mut m: Mesh, p: math.Vec3, paint: f32, along: f32, top: f32) {
+    m.data.push(p.x)
+    m.data.push(p.y)
+    m.data.push(p.z)
+    m.data.push(paint)
+    m.data.push(along)
+    m.data.push(top)
+}
+
+fn Mesh.tri(mut m: Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, paint: f32) {
+    m.corner(a, paint, 0.0, 0.0)
+    m.corner(b, paint, 0.0, 0.0)
+    m.corner(c, paint, 0.0, 0.0)
+}
+
+/// A wall from `a` to `b` along the bottom and from `d` to `c` along the top.
+/// The windows start `from` metres along and end `to`.
+fn Mesh.wall(mut m: Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, paint: f32, from: f32, to: f32) {
+    let top = std.f32.max(c.y, d.y)
+    m.corner(a, paint, from, top)
+    m.corner(b, paint, to, top)
+    m.corner(c, paint, to, top)
+    m.corner(a, paint, from, top)
+    m.corner(c, paint, to, top)
+    m.corner(d, paint, from, top)
+}
+
+fn Mesh.quad(mut m: Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, paint: f32) {
+    m.tri(a, b, c, paint)
+    m.tri(a, c, d, paint)
+}
+
+/// An open cone or cylinder from `a` to `b`.
+fn Mesh.beam(mut m: Mesh, a: math.Vec3, b: math.Vec3, ra: f32, rb: f32, sides: u64, paint: f32) {
+    let axis = b.sub(a).normalize_or_zero()
+    let helper = if std.f32.abs(axis.y) > 0.9 { math.Vec3.X } else { math.Vec3.Y }
+    let u = helper.cross(axis).normalize_or_zero()
+    let v = axis.cross(u)
+    for i in 0..sides {
+        let step = std.f32.TAU / sides.to_f32()
+        let t0 = (i.to_f32() + 0.5) * step
+        let t1 = (i.to_f32() + 1.5) * step
+        let d0 = u.scale(std.f32.cos(t0)).add(v.scale(std.f32.sin(t0)))
+        let d1 = u.scale(std.f32.cos(t1)).add(v.scale(std.f32.sin(t1)))
+        m.quad(a.add(d0.scale(ra)), a.add(d1.scale(ra)), b.add(d1.scale(rb)), b.add(d0.scale(rb)), paint)
+    }
+}

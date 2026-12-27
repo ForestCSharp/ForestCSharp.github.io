@@ -1,0 +1,133 @@
+namespace world
+
+const HANCOCK_PLACE: u64 = 0
+const SEARS_PLACE: u64 = 1
+const REGIS_PLACE: u64 = 2
+
+/// A landmark that opens a page. The order matches `PLACES` in world.js, and the shader's `glow`.
+@derive(Copy)
+struct Place {
+    x: f32
+    z: f32
+    /// Roof height above the street, and how far from the middle a click still counts.
+    height: f32
+    radius: f32
+    label_y: f32
+    /// Where the camera stops, relative to the tower's foot, and the height it looks at.
+    stop: math.Vec3
+    look_y: f32
+}
+
+const PLACES: [Place; 3] = [
+    Place { x: 157.7, z: -1536.0, height: 344.0, radius: 42.0, label_y: 475.0, stop: math.Vec3 { x: 560.0, y: 300.0, z: 330.0 }, look_y: 215.0 },
+    Place { x: -904.0, z: 681.0, height: 442.0, radius: 40.0, label_y: 545.0, stop: math.Vec3 { x: 640.0, y: 400.0, z: 260.0 }, look_y: 320.0 },
+    Place { x: 621.0, z: -250.0, height: 363.0, radius: 42.0, label_y: 385.0, stop: math.Vec3 { x: 520.0, y: 250.0, z: 300.0 }, look_y: 200.0 },
+]
+
+/// A point on the Hancock's face: `u` across it in -1..1, `t` from the street to the roof.
+fn hancock_point(face: u64, u: f32, t: f32, out: f32) -> math.Vec3 {
+    let p = PLACES[HANCOCK_PLACE]
+    // 80 by 50 m at the street, narrowing to 49 by 31 m at the roof.
+    let w = std.f32.lerp(40.0, 24.6, t) + out
+    let d = std.f32.lerp(25.0, 15.7, t) + out
+    let y = STREET_LEVEL + t * p.height
+    match face {
+        0 => v3(p.x + u * w, y, p.z + d)
+        1 => v3(p.x + w, y, p.z - u * d)
+        2 => v3(p.x - u * w, y, p.z - d)
+        _ => v3(p.x - w, y, p.z + u * d)
+    }
+}
+
+fn hancock(mut m: Mesh, mut grid: [f32]) {
+    let p = PLACES[HANCOCK_PLACE]
+    let skin = paint(HANCOCK, rgb(0x34373c), 5)
+    let steel = paint(PLAIN, rgb(0x202226), 0)
+    for face in 0..4u64 {
+        m.wall(hancock_point(face, -1.0, 0.0, 0.0), hancock_point(face, 1.0, 0.0, 0.0), hancock_point(face, 1.0, 1.0, 0.0), hancock_point(face, -1.0, 1.0, 0.0), skin, 0.0, if face % 2 == 0 { 81.0 } else { 51.0 })
+        m.beam(hancock_point(face, 1.0, 0.0, 0.0), hancock_point(face, 1.0, 1.0, 0.0), 1.1, 1.0, 4, steel)
+        // Five and a half braces up each side.
+        for i in 0..11u64 {
+            let t0 = i.to_f32() / 11.0
+            let t1 = (i.to_f32() + 1.0) / 11.0
+            let u0: f32 = if i % 2 == 0 { 1.0 } else { 0.0 }
+            let u1 = 1.0f32 - u0
+            for flip in [-1.0f32, 1.0] {
+                m.beam(hancock_point(face, u0 * flip, t0, 0.3), hancock_point(face, u1 * flip, t1, 0.3), 1.0, 1.0, 4, steel)
+            }
+            if i % 2 == 0 {
+                m.beam(hancock_point(face, -1.0, t0, 0.3), hancock_point(face, 1.0, t0, 0.3), 0.9, 0.9, 4, steel)
+            }
+        }
+    }
+    m.quad(hancock_point(0, -1.0, 1.0, 0.0), hancock_point(0, 1.0, 1.0, 0.0), hancock_point(2, -1.0, 1.0, 0.0), hancock_point(2, 1.0, 1.0, 0.0), steel)
+    let mast = paint(PLAIN, rgb(0xd8d8d6), 0)
+    for x in [142.0f32, 173.4] {
+        let roof = STREET_LEVEL + p.height
+        m.beam(v3(x, roof, p.z), v3(x, roof + 40.0, p.z), 2.4, 1.8, 8, mast)
+        m.beam(v3(x, roof + 40.0, p.z), v3(x, STREET_LEVEL + 457.0, p.z), 1.2, 0.4, 6, mast)
+    }
+    let corners = [math.Vec2.new(p.x - 40.0, p.z - 25.0), math.Vec2.new(p.x + 40.0, p.z - 25.0), math.Vec2.new(p.x + 40.0, p.z + 25.0), math.Vec2.new(p.x - 40.0, p.z + 25.0)]
+    raise_tri(mut grid, corners[0], corners[1], corners[2], STREET_LEVEL + 457.0)
+    raise_tri(mut grid, corners[0], corners[2], corners[3], STREET_LEVEL + 457.0)
+}
+
+/// How far one of the St. Regis' stems reaches, against its footprint, at a corner between
+/// modules. The stems flare in and out in turn, so where one is wide its neighbour is narrow.
+fn regis_flare(top: f32, corner: u64) -> math.Vec2 {
+    let odd: u64 = if top > 200.0 && top < 300.0 { 1 } else { 0 }
+    if (corner + odd) % 2 == 0 { math.Vec2.new(0.94, 0.84) } else { math.Vec2.new(1.08, 1.05) }
+}
+
+/// Twelve floors of the St. Regis.
+const REGIS_MODULE: f32 = 45.4
+
+fn regis_corner(p: math.Vec2, middle: math.Vec2, top: f32, corner: u64, y: f32) -> math.Vec3 {
+    let s = regis_flare(top, corner)
+    v3(middle.x + (p.x - middle.x) * s.x, y, middle.y + (p.y - middle.y) * s.y)
+}
+
+/// One wall of a stem, over its whole height.
+fn regis_wall(mut m: Mesh, a: math.Vec2, b: math.Vec2, middle: math.Vec2, top: f32, look: f32) {
+    let modules = ((top - STREET_LEVEL) / REGIS_MODULE + 0.5).to_u64()
+    for i in 0..modules {
+        let y0 = STREET_LEVEL + i.to_f32() * REGIS_MODULE
+        let y1 = if i + 1 == modules { top } else { y0 + REGIS_MODULE }
+        m.wall(
+            regis_corner(a, middle, top, i, y0),
+            regis_corner(b, middle, top, i, y0),
+            regis_corner(b, middle, top, i + 1, y1),
+            regis_corner(a, middle, top, i + 1, y1),
+            look,
+            0.0,
+            std.f32.round(b.sub(a).length() / 1.5) * 1.5,
+        )
+    }
+}
+
+const WHEEL_RADIUS: f32 = 28.5
+
+/// A point on the rim, `x` metres out from its middle plane.
+fn rim(hub: math.Vec3, i: u64, x: f32) -> math.Vec3 {
+    let a = i.to_f32() * std.f32.TAU / 42.0
+    hub.add(v3(x, std.f32.sin(a) * WHEEL_RADIUS, std.f32.cos(a) * WHEEL_RADIUS))
+}
+
+/// The Centennial Wheel on Navy Pier.
+fn wheel(mut m: Mesh, mut grid: [f32]) {
+    let hub = v3(1452.5, STREET_LEVEL + 31.5, -744.7)
+    let steel = paint(PLAIN, rgb(0xe6e6e2), 0)
+    let blue = paint(PLAIN, rgb(0x2f5f93), 0)
+    for i in 0..42u64 {
+        for x in [-1.6f32, 1.6] {
+            m.beam(rim(hub, i, x), rim(hub, i + 1, x), 0.35, 0.35, 4, steel)
+            if i % 2 == 0 { m.beam(hub.add(v3(x, 0.0, 0.0)), rim(hub, i, x), 0.18, 0.18, 3, steel) }
+        }
+        let car = rim(hub, i, 0.0)
+        m.beam(car.add(v3(0.0, -2.6, 0.0)), car, 1.3, 1.3, 6, blue)
+    }
+    for x in [-4.5f32, 4.5] {
+        for z in [-14.0f32, 14.0] { m.beam(v3(hub.x + x, STREET_LEVEL, hub.z + z), hub.add(v3(x * 0.4, 0.0, 0.0)), 0.8, 0.6, 6, steel) }
+    }
+    raise_edge(mut grid, math.Vec2.new(hub.x, hub.z - WHEEL_RADIUS), math.Vec2.new(hub.x, hub.z + WHEEL_RADIUS), STREET_LEVEL + 63.0)
+}

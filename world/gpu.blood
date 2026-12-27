@@ -1,0 +1,295 @@
+namespace world
+
+/// WebGPU as world.js exposes it. Descriptors are JSON, and `{"ref":n}` in one names the
+/// object with handle `n`. Handle 0 is the canvas texture of the current frame.
+extern service Gpu {
+    /// `device[kind](desc)`, such as `createBuffer`.
+    fn create(kind: [u8], desc: [u8]) -> u32 = "gpu_create";
+    fn view(texture: u32) -> u32 = "gpu_view";
+    fn destroy(handle: u32) = "gpu_destroy";
+    fn write(buffer: u32, data: [f32]) = "gpu_write";
+    fn begin_pass(desc: [u8]) = "gpu_begin_pass";
+    fn set_pipeline(pipeline: u32) = "gpu_set_pipeline";
+    fn set_bind_group(slot: u32, group: u32) = "gpu_set_bind_group";
+    fn set_vertex_buffer(slot: u32, buffer: u32) = "gpu_set_vertex_buffer";
+    fn draw(vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) = "gpu_draw";
+    fn end_pass() = "gpu_end_pass";
+    fn submit() = "gpu_submit";
+}
+
+/// The HTML around the canvas.
+extern service Page {
+    /// Move a place's label. `x` and `y` are fractions of the canvas from its top left.
+    fn label(place: u32, x: f32, y: f32, visible: u32) = "page_label";
+    fn open(place: u32) = "page_open";
+}
+
+fn create(kind: str, desc: str) -> u32 needs { Gpu } {
+    Gpu.create(std.bytes.of_str(kind), std.bytes.of_str(desc))
+}
+
+const VERTEX_USAGE: u32 = 40 // VERTEX | COPY_DST
+const UNIFORM_USAGE: u32 = 72 // UNIFORM | COPY_DST
+
+fn buffer(data: [f32], usage: u32) -> u32 needs { Gpu } {
+    let id = create("createBuffer", "{\"size\":${data.len() * 4},\"usage\":$usage}")
+    Gpu.write(id, data)
+    id
+}
+
+const SHADOW_SIZE: u32 = 4096
+/// The map from above, at 4 m, and the openness grid at 16 m with 20 layers. The shader knows the heights.
+const TOP_WIDTH: u32 = 1800
+const TOP_DEPTH: u32 = 2304
+const OPEN_LAYERS: u32 = 20
+/// Corners of one tree in `tree_point`.
+const TREE_CORNERS: u32 = 252
+/// Corners of one car in `car_vs`.
+const CAR_CORNERS: u32 = 60
+
+@repr(C)
+@derive(Copy)
+pub struct Pipelines {
+    far_shadow: u32
+    near_shadow: u32
+    tree_far: u32
+    tree_near: u32
+    scene: u32
+    trees: u32
+    cars: u32
+    backdrop: u32
+    bloom: u32
+    present: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Targets {
+    color: u32
+    color_view: u32
+    depth: u32
+    depth_view: u32
+    light: u32
+    light_view: u32
+    bloom: u32
+    bloom_view: u32
+    bloom_group: u32
+    present_group: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Resources {
+    pipelines: Pipelines
+    targets: Targets
+    vertices: u32
+    vertex_count: u32
+    trees: u32
+    tree_count: u32
+    cars: u32
+    car_count: u32
+    frame: u32
+    frame_group: u32
+    far_view: u32
+    near_view: u32
+    baked_group: u32
+    post_layout: u32
+    smooth: u32
+}
+
+fn attribute(slot: u32, offset: u32, format: str) -> str {
+    "{\"shaderLocation\":$slot,\"offset\":$offset,\"format\":\"$format\"}"
+}
+
+fn vertex_part(shader: u32, entry: str, buffers: str) -> str {
+    "\"vertex\":{\"module\":{\"ref\":$shader},\"entryPoint\":\"$entry\",\"buffers\":[$buffers]}"
+}
+
+fn fragment_part(shader: u32, entry: str, target: str) -> str {
+    "\"fragment\":{\"module\":{\"ref\":$shader},\"entryPoint\":\"$entry\",\"targets\":[$target]}"
+}
+
+fn pipeline(layout: u32, parts: str) -> u32 needs { Gpu } {
+    create("createRenderPipeline", "{\"layout\":{\"ref\":$layout},$parts}")
+}
+
+fn layout_of(groups: str) -> u32 needs { Gpu } {
+    create("createPipelineLayout", "{\"bindGroupLayouts\":[$groups]}")
+}
+
+/// `usage` 16 is RENDER_ATTACHMENT, 4 TEXTURE_BINDING.
+fn texture(width: u32, height: u32, format: str, samples: u32, usage: u32) -> u32 needs { Gpu } {
+    create("createTexture", "{\"size\":[$width,$height],\"format\":\"$format\",\"sampleCount\":$samples,\"usage\":$usage}")
+}
+
+fn sees(slot: u32, what: str) -> str { "{\"binding\":$slot,\"visibility\":2,$what}" }
+fn holds(slot: u32, id: u32) -> str { "{\"binding\":$slot,\"resource\":{\"ref\":$id}}" }
+
+const HDR: str = "{\"format\":\"rgba16float\"}"
+const DEEP: str = "\"texture\":{\"sampleType\":\"depth\"}"
+const FLAT: str = "\"texture\":{}"
+
+fn begin(colors: str, depth: str) needs { Gpu } {
+    let rest = if depth.len() == 0 { "" } else { ",\"depthStencilAttachment\":$depth" }
+    Gpu.begin_pass(std.bytes.of_str("{\"colorAttachments\":[$colors]$rest}"))
+}
+
+fn paints(view: u32) -> str { "{\"view\":{\"ref\":$view},\"loadOp\":\"clear\",\"storeOp\":\"store\"}" }
+fn deepens(view: u32, clear: u32) -> str { "{\"view\":{\"ref\":$view},\"depthClearValue\":$clear,\"depthLoadOp\":\"clear\",\"depthStoreOp\":\"store\"}" }
+
+/// Fill a target with one full-screen draw.
+fn fill(pipeline: u32, target: str, frame_group: u32, group: u32, layer: u32) needs { Gpu } {
+    begin(target, "")
+    Gpu.set_pipeline(pipeline)
+    Gpu.set_bind_group(0, frame_group)
+    if group != 0 { Gpu.set_bind_group(1, group) }
+    Gpu.draw(3, 1, 0, layer)
+    Gpu.end_pass()
+}
+
+/// Upload the city and bake what never changes: the map from above, the openness and the sky.
+fn create_resources(vertices: [f32], trees: [f32], cars: [f32], first_frame: [f32]) -> Resources needs { Gpu } {
+    let code = std.json.encode(SHADER)
+    let shader = create("createShaderModule", "{\"code\":$code}")
+    let frame = buffer(first_frame, UNIFORM_USAGE)
+    let frame_layout = create("createBindGroupLayout", "{\"entries\":[{\"binding\":0,\"visibility\":3,\"buffer\":{}}]}")
+    let frame_group = create("createBindGroup", "{\"layout\":{\"ref\":$frame_layout},\"entries\":[{\"binding\":0,\"resource\":{\"buffer\":{\"ref\":$frame}}}]}")
+    let city = buffer(vertices, VERTEX_USAGE)
+    let city_count = (vertices.len() / VERTEX_FLOATS).to_u32()
+
+    let top_layout = create("createBindGroupLayout", "{\"entries\":[${sees(3, DEEP)}]}")
+    let baked_layout = create("createBindGroupLayout", "{\"entries\":[${sees(0, DEEP)},${sees(1, DEEP)},${sees(2, "\"sampler\":{\"type\":\"comparison\"}")},${sees(3, DEEP)},${sees(4, FLAT)},${sees(5, "\"texture\":{\"viewDimension\":\"3d\"}")},${sees(6, FLAT)},${sees(7, FLAT)},${sees(8, "\"sampler\":{}")},${sees(9, FLAT)}]}")
+    let post_layout = create("createBindGroupLayout", "{\"entries\":[${sees(0, FLAT)},${sees(1, FLAT)},${sees(2, "\"sampler\":{}")}]}")
+    let alone = layout_of("{\"ref\":$frame_layout}")
+    let with_top = layout_of("{\"ref\":$frame_layout},{\"ref\":$top_layout}")
+    let with_baked = layout_of("{\"ref\":$frame_layout},{\"ref\":$baked_layout}")
+    let with_post = layout_of("{\"ref\":$frame_layout},{\"ref\":$post_layout}")
+
+    let corners = "{\"arrayStride\":24,\"attributes\":[${attribute(0, 0, "float32x3")},${attribute(1, 12, "float32x3")}]}"
+    let each_tree = "{\"arrayStride\":16,\"stepMode\":\"instance\",\"attributes\":[${attribute(0, 0, "float32x4")}]}"
+    let casts = "\"depthStencil\":{\"format\":\"depth16unorm\",\"depthWriteEnabled\":true,\"depthCompare\":\"less\",\"depthBias\":1,\"depthBiasSlopeScale\":2.0}"
+    // Depth runs from 1 at the lens to 0 at the horizon, which keeps far walls from flickering.
+    let solid = "\"depthStencil\":{\"format\":\"depth32float\",\"depthWriteEnabled\":true,\"depthCompare\":\"greater\"},\"multisample\":{\"count\":4"
+    let screen = vertex_part(shader, "screen_vs", "")
+
+    let far_view = Gpu.view(texture(SHADOW_SIZE, SHADOW_SIZE, "depth16unorm", 1, 20))
+    let near_view = Gpu.view(texture(SHADOW_SIZE, SHADOW_SIZE, "depth16unorm", 1, 20))
+    let top_view = Gpu.view(texture(TOP_WIDTH, TOP_DEPTH, "depth32float", 1, 20))
+    let top_color = Gpu.view(texture(TOP_WIDTH, TOP_DEPTH, "rgba8unorm", 1, 20))
+    let sky = Gpu.view(texture(2560, 640, "rgba16float", 1, 20))
+    let ambient = Gpu.view(texture(64, 32, "rgba16float", 1, 20))
+    let soft_sky = Gpu.view(texture(256, 64, "rgba16float", 1, 20))
+    let open = Gpu.view(create("createTexture", "{\"size\":[${TOP_WIDTH / 4},${TOP_DEPTH / 4},$OPEN_LAYERS],\"dimension\":\"3d\",\"format\":\"rgba8unorm\",\"usage\":20}"))
+    let compare = create("createSampler", "{\"compare\":\"less\",\"magFilter\":\"linear\",\"minFilter\":\"linear\"}")
+    let smooth = create("createSampler", "{\"addressModeU\":\"repeat\",\"magFilter\":\"linear\",\"minFilter\":\"linear\"}")
+
+    begin(paints(top_color), deepens(top_view, 0))
+    Gpu.set_pipeline(pipeline(alone, "${vertex_part(shader, "top_vs", corners)},${fragment_part(shader, "top_fs", "{\"format\":\"rgba8unorm\"}")},\"depthStencil\":{\"format\":\"depth32float\",\"depthWriteEnabled\":true,\"depthCompare\":\"greater\"}"))
+    Gpu.set_bind_group(0, frame_group)
+    Gpu.set_vertex_buffer(0, city)
+    Gpu.draw(city_count, 1, 0, 0)
+    Gpu.end_pass()
+    let top_group = create("createBindGroup", "{\"layout\":{\"ref\":$top_layout},\"entries\":[${holds(3, top_view)}]}")
+    let opens = pipeline(with_top, "$screen,${fragment_part(shader, "openness_fs", "{\"format\":\"rgba8unorm\"}")}")
+    for layer in 0..OPEN_LAYERS {
+        fill(opens, "{\"view\":{\"ref\":$open},\"depthSlice\":$layer,\"loadOp\":\"clear\",\"storeOp\":\"store\"}", frame_group, top_group, layer)
+    }
+    fill(pipeline(alone, "$screen,${fragment_part(shader, "sky_fs", HDR)}"), paints(sky), frame_group, 0, 0)
+    fill(pipeline(alone, "$screen,${fragment_part(shader, "ambient_fs", HDR)}"), paints(ambient), frame_group, 0, 0)
+    let sky_group = create("createBindGroup", "{\"layout\":{\"ref\":$post_layout},\"entries\":[${holds(0, sky)},${holds(1, sky)},${holds(2, smooth)}]}")
+    fill(pipeline(with_post, "$screen,${fragment_part(shader, "soft_sky_fs", HDR)}"), paints(soft_sky), frame_group, sky_group, 0)
+
+    Resources {
+        pipelines: Pipelines {
+            far_shadow: pipeline(alone, "${vertex_part(shader, "far_shadow_vs", corners)},$casts")
+            near_shadow: pipeline(alone, "${vertex_part(shader, "near_shadow_vs", corners)},$casts")
+            tree_far: pipeline(alone, "${vertex_part(shader, "tree_far_vs", each_tree)},$casts")
+            tree_near: pipeline(alone, "${vertex_part(shader, "tree_near_vs", each_tree)},$casts")
+            scene: pipeline(with_baked, "${vertex_part(shader, "scene_vs", corners)},${fragment_part(shader, "scene_fs", HDR)},$solid}")
+            trees: pipeline(with_baked, "${vertex_part(shader, "tree_vs", each_tree)},${fragment_part(shader, "tree_fs", HDR)},$solid,\"alphaToCoverageEnabled\":true}")
+            cars: pipeline(with_baked, "${vertex_part(shader, "car_vs", each_tree)},${fragment_part(shader, "car_fs", HDR)},$solid}")
+            backdrop: pipeline(with_baked, "${vertex_part(shader, "backdrop_vs", "")},${fragment_part(shader, "backdrop_fs", HDR)},\"depthStencil\":{\"format\":\"depth32float\",\"depthWriteEnabled\":false,\"depthCompare\":\"greater-equal\"},\"multisample\":{\"count\":4}")
+            bloom: pipeline(with_post, "$screen,${fragment_part(shader, "bloom_fs", HDR)}")
+            present: pipeline(with_post, "$screen,${fragment_part(shader, "present_fs", "{\"format\":\"bgra8unorm\"}")}")
+        }
+        targets: NO_TARGETS
+        vertices: city
+        vertex_count: city_count
+        trees: buffer(trees, VERTEX_USAGE)
+        tree_count: (trees.len() / 4).to_u32()
+        cars: buffer(cars, VERTEX_USAGE)
+        car_count: (cars.len() / 4).to_u32()
+        frame
+        frame_group
+        far_view
+        near_view
+        baked_group: create("createBindGroup", "{\"layout\":{\"ref\":$baked_layout},\"entries\":[${holds(0, far_view)},${holds(1, near_view)},${holds(2, compare)},${holds(3, top_view)},${holds(4, top_color)},${holds(5, open)},${holds(6, sky)},${holds(7, ambient)},${holds(8, smooth)},${holds(9, soft_sky)}]}")
+        post_layout
+        smooth
+    }
+}
+
+/// For before there is a device, and for tests.
+const NO_GPU: Resources = Resources {
+    pipelines: Pipelines { far_shadow: 0, near_shadow: 0, tree_far: 0, tree_near: 0, scene: 0, trees: 0, cars: 0, backdrop: 0, bloom: 0, present: 0 }
+    targets: NO_TARGETS
+    vertices: 0, vertex_count: 0, trees: 0, tree_count: 0, cars: 0, car_count: 0, frame: 0, frame_group: 0, far_view: 0, near_view: 0, baked_group: 0, post_layout: 0, smooth: 0
+}
+
+const NO_TARGETS: Targets = Targets { color: 0, color_view: 0, depth: 0, depth_view: 0, light: 0, light_view: 0, bloom: 0, bloom_view: 0, bloom_group: 0, present_group: 0 }
+
+fn create_targets(r: Resources, width: u32, height: u32) -> Targets needs { Gpu } {
+    let color = texture(width, height, "rgba16float", 4, 16)
+    let depth = texture(width, height, "depth32float", 4, 16)
+    let light = texture(width, height, "rgba16float", 1, 20)
+    let bloom = texture(width / 8 + 1, height / 8 + 1, "rgba16float", 1, 20)
+    let light_view = Gpu.view(light)
+    let bloom_view = Gpu.view(bloom)
+    let sky = r.smooth
+    Targets {
+        color, color_view: Gpu.view(color), depth, depth_view: Gpu.view(depth), light, light_view, bloom, bloom_view
+        // The blur reads only the first of its two pictures.
+        bloom_group: create("createBindGroup", "{\"layout\":{\"ref\":${r.post_layout}},\"entries\":[${holds(0, light_view)},${holds(1, light_view)},${holds(2, sky)}]}")
+        present_group: create("createBindGroup", "{\"layout\":{\"ref\":${r.post_layout}},\"entries\":[${holds(0, light_view)},${holds(1, bloom_view)},${holds(2, sky)}]}")
+    }
+}
+
+fn cast_shadows(r: Resources, view: u32, city: u32, trees: u32) needs { Gpu } {
+    begin("", deepens(view, 1))
+    Gpu.set_bind_group(0, r.frame_group)
+    Gpu.set_pipeline(city)
+    Gpu.set_vertex_buffer(0, r.vertices)
+    Gpu.draw(r.vertex_count, 1, 0, 0)
+    Gpu.set_pipeline(trees)
+    Gpu.set_vertex_buffer(0, r.trees)
+    Gpu.draw(TREE_CORNERS, r.tree_count, 0, 0)
+    Gpu.end_pass()
+}
+
+/// Draw a frame. The sun and the city hold still, so each shadow map lasts until it is moved.
+fn render(r: Resources, frame: [f32], far_shadows: bool, near_shadows: bool) needs { Gpu } {
+    Gpu.write(r.frame, frame)
+    if far_shadows { cast_shadows(r, r.far_view, r.pipelines.far_shadow, r.pipelines.tree_far) }
+    if near_shadows { cast_shadows(r, r.near_view, r.pipelines.near_shadow, r.pipelines.tree_near) }
+
+    let t = r.targets
+    begin("{\"view\":{\"ref\":${t.color_view}},\"resolveTarget\":{\"ref\":${t.light_view}},\"loadOp\":\"clear\",\"storeOp\":\"discard\"}", "{\"view\":{\"ref\":${t.depth_view}},\"depthClearValue\":0,\"depthLoadOp\":\"clear\",\"depthStoreOp\":\"discard\"}")
+    Gpu.set_bind_group(0, r.frame_group)
+    Gpu.set_bind_group(1, r.baked_group)
+    Gpu.set_pipeline(r.pipelines.scene)
+    Gpu.set_vertex_buffer(0, r.vertices)
+    Gpu.draw(r.vertex_count, 1, 0, 0)
+    Gpu.set_pipeline(r.pipelines.trees)
+    Gpu.set_vertex_buffer(0, r.trees)
+    Gpu.draw(TREE_CORNERS, r.tree_count, 0, 0)
+    Gpu.set_pipeline(r.pipelines.cars)
+    Gpu.set_vertex_buffer(0, r.cars)
+    Gpu.draw(CAR_CORNERS, r.car_count, 0, 0)
+    Gpu.set_pipeline(r.pipelines.backdrop)
+    Gpu.draw(3, 1, 0, 0)
+    Gpu.end_pass()
+
+    fill(r.pipelines.bloom, paints(t.bloom_view), r.frame_group, t.bloom_group, 0)
+    fill(r.pipelines.present, paints(0), r.frame_group, t.present_group, 0)
+    Gpu.submit()
+}
