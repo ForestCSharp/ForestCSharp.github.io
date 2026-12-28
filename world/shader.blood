@@ -10,7 +10,7 @@ struct Frame {
   far_light: mat4x4f,   // Shadow maps: the whole city, and the part around the camera.
   near_light: mat4x4f,
   eye: vec4f,      // w: seconds
-  right: vec4f,    // xyz: scaled by the half-width of the view at distance 1
+  right: vec4f,    // xyz: scaled by the half-width of the view at distance 1. w: how far off walls turn plain
   up: vec4f,       // xyz: scaled by the half-height
   forward: vec4f,
   sun: vec4f,      // xyz: towards the sun
@@ -30,6 +30,8 @@ struct Frame {
 @group(1) @binding(0) var post_in: texture_2d<f32>;
 @group(1) @binding(1) var post_bloom: texture_2d<f32>;
 @group(1) @binding(2) var post_sampler: sampler;
+
+override FAR: bool = false;             // For walls that are all past f.right.w.
 
 const PI = 3.14159265;
 const SUN = vec3f(15.2, 11.6, 7.5);     // What is left of 20 after the air, from 17 degrees up.
@@ -423,6 +425,19 @@ fn march(m: ptr<function, March>) -> bool {
   return false;
 }
 
+// The light off the wall a ray meets between `low` and `high` metres on.
+fn mirror_light(from_: vec3f, dir: vec3f, low: f32, high: f32) -> vec3f {
+  let hit = from_ + dir * low;
+  let color = textureLoad(top_color, vec2i((from_.xz + dir.xz * (high + 1.0) - MAP_MIN) * 0.25), 0).rgb;
+  let floors = 0.55 + 0.45 * smoothstep(0.35, 0.5, abs(fract(hit.y / 3.9) - 0.5));
+  let back = normalize(vec3f(-dir.x, 0.0, -dir.z) + 1e-5);
+  let facing = max(dot(back, f.sun.xyz), 0.0);
+  let lit = (f.far_light * vec4f(hit - dir * 6.0, 1.0)).xyz;
+  let shade = textureSampleCompareLevel(far_shadow, shadow_sampler, lit.xy * vec2f(0.5, -0.5) + 0.5, lit.z - 0.0004);
+  let seen = color * mix(1.0, floors, smoothstep(0.0, 1.0, 300.0 / low)) * (ambient(back) * open_sky(hit, back) + SUN * facing * shade / PI);
+  return hazed(seen, dir, low);
+}
+
 // What a mirror at `from_` shows: the city, traced through its height map, or the sky.
 fn mirrored(from_: vec3f, dir: vec3f) -> vec3f {
   var m = March(from_, dir, 4.0, 8.0, false);
@@ -439,21 +454,32 @@ fn mirrored(from_: vec3f, dir: vec3f) -> vec3f {
     let q = from_ + dir * mid;
     if (q.y < textureLoad(top_depth, vec2i((q.xz - MAP_MIN) * 0.25), 0) * MAP_TOP) { high = mid; } else { low = mid; }
   }
-  let hit = from_ + dir * low;
-  let color = textureLoad(top_color, vec2i((from_.xz + dir.xz * (high + 1.0) - MAP_MIN) * 0.25), 0).rgb;
-  let floors = 0.55 + 0.45 * smoothstep(0.35, 0.5, abs(fract(hit.y / 3.9) - 0.5));
-  let back = normalize(vec3f(-dir.x, 0.0, -dir.z) + 1e-5);
-  let facing = max(dot(back, f.sun.xyz), 0.0);
-  let lit = (f.far_light * vec4f(hit - dir * 6.0, 1.0)).xyz;
-  let shade = textureSampleCompareLevel(far_shadow, shadow_sampler, lit.xy * vec2f(0.5, -0.5) + 0.5, lit.z - 0.0004);
-  let seen = color * mix(1.0, floors, smoothstep(0.0, 1.0, 300.0 / low)) * (ambient(back) * open_sky(hit, back) + SUN * facing * shade / PI);
-  return hazed(seen, dir, low);
+  return mirror_light(from_, dir, low, high);
+}
+
+fn is_under(p: vec3f) -> bool {
+  return p.y < textureLoad(top_depth, vec2i(clamp((p.xz - MAP_MIN) * 0.25, vec2f(0.0), MAP_SIZE * 0.25 - 1.0)), 0) * MAP_TOP;
+}
+
+// A cheap `mirrored` for far walls: a look at five distances, then the ground or the sky.
+fn glimpsed(from_: vec3f, dir: vec3f) -> vec3f {
+  let ground = select(1e6, from_.y / max(-dir.y, 1e-4), dir.y < 0.0);
+  var t = ground;
+  if (is_under(from_ + dir * 14.0)) { t = 14.0; }
+  else if (is_under(from_ + dir * 32.0)) { t = 32.0; }
+  else if (is_under(from_ + dir * 75.0)) { t = 75.0; }
+  else if (is_under(from_ + dir * 170.0)) { t = 170.0; }
+  else if (is_under(from_ + dir * 390.0)) { t = 390.0; }
+  if (t > 1700.0) { return sky(dir); }
+  t = min(t, ground);
+  return mirror_light(from_, dir, t, t);
 }
 
 struct Smear {
   sum: vec3f,
   clear: f32,
   t: f32,
+  grow: f32,   // How much longer each step is than the last.
 }
 
 // Take one step. Answers whether that was the last.
@@ -469,7 +495,7 @@ fn smear(m: ptr<function, Smear>, from_: vec3f, dir: vec3f, spread: f32, light: 
     (*m).sum += hazed(textureLoad(top_color, at, 0).rgb * light * 0.7, dir, t) * hit * (*m).clear;
     (*m).clear *= 1.0 - hit;
   }
-  (*m).t *= 1.13;
+  (*m).t *= (*m).grow;
   return (*m).clear <= 0.03;
 }
 
@@ -477,7 +503,7 @@ fn smear(m: ptr<function, Smear>, from_: vec3f, dir: vec3f, spread: f32, light: 
 fn smeared(from_: vec3f, dir: vec3f, spread: f32) -> vec3f {
   let back = normalize(vec3f(-dir.x, 0.0, -dir.z) + 1e-5);
   let light = ambient(back) * 0.7 + SUN * max(dot(back, f.sun.xyz), 0.0) / PI * 0.6;
-  var m = Smear(vec3f(0.0), 1.0, 12.0);
+  var m = Smear(vec3f(0.0), 1.0, 12.0, mix(1.13, 1.28, smoothstep(0.5, 1.5, distance(from_, f.eye.xyz) / f.right.w)));
   for (var i = 0; i < 10; i++) {
     if (smear(&m, from_, dir, spread, light) || smear(&m, from_, dir, spread, light) || smear(&m, from_, dir, spread, light) || smear(&m, from_, dir, spread, light)) { break; }
   }
@@ -573,7 +599,7 @@ fn roof(tint: vec3f, seed: f32, world: vec3f, size: f32) -> Surface {
   return plain(c * stains * seams * (0.9 + 0.2 * mix(0.5, noise(p * 7.0), fine)), 0.92, vec3f(0.0, 1.0, 0.0));
 }
 
-fn facade(style: u32, tint: vec3f, seed: f32, world: vec3f, dir: vec3f, n: vec3f, tangent: vec3f, along: f32, across: f32, rise: f32, open: f32, shade_in: f32, top: f32) -> Surface {
+fn facade(style: u32, tint: vec3f, seed: f32, world: vec3f, dir: vec3f, n: vec3f, tangent: vec3f, along: f32, across: f32, rise: f32, open: f32, shade_in: f32, top: f32, detail: f32) -> Surface {
   let curtain = style == 3u || style == 7u;
   let steel = style == 5u || style == 6u;
   let kind = hash(vec2f(seed, 17.0));
@@ -596,7 +622,7 @@ fn facade(style: u32, tint: vec3f, seed: f32, world: vec3f, dir: vec3f, n: vec3f
   let at = vec2f(along, world.y - 3.0) / size;
   let w = vec2f(across, rise) / size;
   let blur = max(w.x, w.y);
-  let close = 1.0 - smoothstep(0.10, 0.42, blur);
+  let close = (1.0 - smoothstep(0.10, 0.42, blur)) * detail;
   let cell = floor(at);
 
   // The glass sits back from the wall, so look and light come in at a slant.
@@ -631,37 +657,42 @@ fn facade(style: u32, tint: vec3f, seed: f32, world: vec3f, dir: vec3f, n: vec3f
   let id = hash(cell * vec2f(37.0, 53.0) + seed * vec2f(71.0, 13.0));
   let id2 = hash(cell.yx * vec2f(19.0, 43.0) + seed * 7.0);
 
-  // A room behind the glass: find the side, floor, ceiling or back the eye ends on.
-  let room = vec3f(bay, floors, 6.0);
-  let start = vec3f(fract(at) * size, 0.0);
-  let ray = vec3f(dot(dir, tangent), dir.y, out);
-  let to_x = (select(0.0, room.x, ray.x > 0.0) - start.x) / select(min(ray.x, -1e-4), max(ray.x, 1e-4), ray.x > 0.0);
-  let to_y = (select(0.0, room.y, ray.y > 0.0) - start.y) / select(min(ray.y, -1e-4), max(ray.y, 1e-4), ray.y > 0.0);
-  let to_z = room.z / ray.z;
-  let hit = min(to_z, min(to_x, to_y));
-  let depth = hit * ray.z / room.z;
-  var inside = vec3f(0.30, 0.27, 0.23) * mix(0.8, 1.2, id2);
-  if (hit == to_y) { inside = select(vec3f(0.16, 0.13, 0.10), vec3f(0.45), ray.y > 0.0); }
-  let on = step(0.91, id);
-  let lamps = select(0.0, 1.0, hit == to_y && ray.y > 0.0) * step(0.6, fract(start.x / bay * 2.0 + hit * ray.x / bay * 2.0));
   let sky_here = ambient(n) * open;
-  let daylight = sky_here * 0.30 * exp(-depth * 2.6);
-  let lamp_light = vec3f(1.0, 0.80, 0.55) * on * (0.55 + 5.0 * lamps);
-  let deep_room = inside * (daylight + lamp_light);
-  let average = vec3f(0.22) * (sky_here * 0.12) + vec3f(1.0, 0.8, 0.55) * 0.020;
-  var behind = mix(average, deep_room, close);
-  // Blinds, drawn to a different height in each window.
-  let drawn = select(id2 * 1.5 - 0.55, id2 * 1.2 - 0.6, curtain);
-  let blind = smoothstep(0.0, 0.03 + blur, drawn - (1.0 - local.y)) * mix(1.0, step(0.35, id), 1.0) * close;
-  let cloth = mix(vec3f(0.40, 0.38, 0.34), vec3f(0.30, 0.31, 0.32), id) * (0.92 + 0.08 * stripes(world.y * 14.0, rise * 14.0, 0.6));
+  var behind = vec3f(0.22) * (sky_here * 0.12) + vec3f(1.0, 0.8, 0.55) * 0.020;
   let sun_blind = SUN * max(dot(n, f.sun.xyz), 0.0) / PI * 0.55;
-  behind = mix(behind, cloth * (sky_here * 0.45 + sun_blind * sun_in * shade_in), blind * 0.7);
+  // The share of the glass that blinds cover, over many windows.
+  behind = mix(behind, vec3f(0.35, 0.34, 0.33) * (sky_here * 0.45 + sun_blind * shade_in * 0.8), select(0.14, 0.07, curtain));
+  var glass_n = n;
+  if (!FAR) {
+    // A room behind the glass: find the side, floor, ceiling or back the eye ends on.
+    let room = vec3f(bay, floors, 6.0);
+    let start = vec3f(fract(at) * size, 0.0);
+    let ray = vec3f(dot(dir, tangent), dir.y, out);
+    let to_x = (select(0.0, room.x, ray.x > 0.0) - start.x) / select(min(ray.x, -1e-4), max(ray.x, 1e-4), ray.x > 0.0);
+    let to_y = (select(0.0, room.y, ray.y > 0.0) - start.y) / select(min(ray.y, -1e-4), max(ray.y, 1e-4), ray.y > 0.0);
+    let to_z = room.z / ray.z;
+    let hit = min(to_z, min(to_x, to_y));
+    let depth = hit * ray.z / room.z;
+    var inside = vec3f(0.30, 0.27, 0.23) * mix(0.8, 1.2, id2);
+    if (hit == to_y) { inside = select(vec3f(0.16, 0.13, 0.10), vec3f(0.45), ray.y > 0.0); }
+    let on = step(0.91, id);
+    let lamps = select(0.0, 1.0, hit == to_y && ray.y > 0.0) * step(0.6, fract(start.x / bay * 2.0 + hit * ray.x / bay * 2.0));
+    let daylight = sky_here * 0.30 * exp(-depth * 2.6);
+    let lamp_light = vec3f(1.0, 0.80, 0.55) * on * (0.55 + 5.0 * lamps);
+    let deep_room = inside * (daylight + lamp_light);
+    behind = mix(behind, deep_room, close);
+    // Blinds, drawn to a different height in each window.
+    let drawn = select(id2 * 1.5 - 0.55, id2 * 1.2 - 0.6, curtain);
+    let blind = smoothstep(0.0, 0.03 + blur, drawn - (1.0 - local.y)) * mix(1.0, step(0.35, id), 1.0) * close;
+    let cloth = mix(vec3f(0.40, 0.38, 0.34), vec3f(0.30, 0.31, 0.32), id) * (0.92 + 0.08 * stripes(world.y * 14.0, rise * 14.0, 0.6));
+    behind = mix(behind, cloth * (sky_here * 0.45 + sun_blind * sun_in * shade_in), blind * 0.7);
 
-  // No two panes hang quite true, which breaks up what a wall of glass reflects.
-  let lean = (vec2f(id, id2) - 0.5) * select(0.012, 0.0035, curtain) * close;
-  let bulge = (vec2f(noise(at * 1.3 + seed), noise(at * 1.1 + 40.0)) - 0.5) * 0.005 * close;
-  let up = vec3f(0.0, 1.0, 0.0);
-  let glass_n = normalize(n + tangent * (lean.x + bulge.x) + up * (lean.y + bulge.y));
+    // No two panes hang quite true, which breaks up what a wall of glass reflects.
+    let lean = (vec2f(id, id2) - 0.5) * select(0.012, 0.0035, curtain) * close;
+    let bulge = (vec2f(noise(at * 1.3 + seed), noise(at * 1.1 + 40.0)) - 0.5) * 0.005 * close;
+    let up = vec3f(0.0, 1.0, 0.0);
+    glass_n = normalize(n + tangent * (lean.x + bulge.x) + up * (lean.y + bulge.y));
+  }
 
   var wall = tint;
   var rough = 0.85;
@@ -759,8 +790,10 @@ fn water(world: vec3f, dir: vec3f, far: f32) -> vec3f {
   // Waves too small to see still tip the reflection up the sky.
   r = normalize(vec3f(r.x, abs(r.y) + sigma * 0.9, r.z));
   var seen = sky(r);
-  if (far < 6000.0) {
-    seen = smeared(vec3f(world.x, 0.5, world.z), r, 0.035 + sigma * 1.2);
+  // Seen from high up, water reflects too little for the towers in it to show.
+  let shown = smoothstep(0.05, 0.10, fresnel);
+  if (far < 6000.0 && shown > 0.0) {
+    seen = mix(seen, smeared(vec3f(world.x, 0.5, world.z), r, 0.035 + sigma * 1.2), shown);
   }
   let deep = mix(vec3f(0.006, 0.030, 0.036), vec3f(0.010, 0.046, 0.046), noise(world.xz * 0.0021));
   let body = deep * (ambient(vec3f(0.0, 1.0, 0.0)) + SUN * f.sun.y / PI) * 1.3;
@@ -851,15 +884,19 @@ fn picked_out(style: u32, glass: f32) -> vec3f {
   let ax = dpdx(v.along);
   let ay = dpdy(v.along);
   let style = v.paint >> 21u;
+  // Near walls lose their detail before their tile changes to the plain shader, so nothing pops.
+  let detail = select(1.0 - smoothstep(0.7, 1.0, e.far / f.right.w), 0.0, FAR);
   var tangent = normalize(vec3f(e.n.z, 0.0, -e.n.x));
   // Point it the way `along` grows.
   tangent *= select(-1.0, 1.0, dot(tangent, e.dx) * ax + dot(tangent, e.dy) * ay >= 0.0);
-  let s = facade(style, tint_of(v.paint), f32(v.paint & 63u), v.world, e.dir, e.n, tangent, v.along, abs(ax) + abs(ay), abs(e.dx.y) + abs(e.dy.y), e.open, e.shade, v.top);
+  let s = facade(style, tint_of(v.paint), f32(v.paint & 63u), v.world, e.dir, e.n, tangent, v.along, abs(ax) + abs(ay), abs(e.dx.y) + abs(e.dy.y), e.open, e.shade, v.top, detail);
   var color = surface_light(v, e, s);
   if (s.glass > 0.0) {
     let fresnel = s.coating + (1.0 - s.coating) * pow(1.0 - max(dot(s.n, -e.dir), 0.0), 5.0);
     let r = reflect(e.dir, s.n);
-    let seen = mirrored(v.world + e.n, r);
+    var seen = vec3f(0.0);
+    if (!FAR && detail > 0.0) { seen = mirrored(v.world + e.n, r) * detail; }
+    if (detail < 1.0) { seen += glimpsed(v.world + e.n, r) * (1.0 - detail); }
     // The sun itself, a little wider than life so it survives the pixel grid.
     let spark = SUN * e.shade * 26.0 * smoothstep(0.9988, 0.9998, dot(r, f.sun.xyz));
     color = mix(color, s.behind * (1.0 - fresnel) + (seen + spark) * fresnel, s.glass);

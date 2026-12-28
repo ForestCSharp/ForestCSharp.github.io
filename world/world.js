@@ -23,6 +23,7 @@ async function start() {
 	context.configure({ device, format: "bgra8unorm", alphaMode: "opaque" });
 
 	const handles = [null]; // Handle 0 is the canvas, filled in as each frame needs it.
+	const sizes = new Map(); // The bytes of each buffer and texture, because browsers do not tell.
 	const stats = createStats(device, timed);
 	let reading = null; // The GPU times of the latest frame, once they arrive.
 	let encoder = null;
@@ -50,12 +51,16 @@ async function start() {
 				const description = describe(at, length);
 				const handle = handles.push(device[text(kind, kindLength)](description)) - 1;
 				entries.set(handle, description.vertex?.entryPoint);
+				if (description.size) {
+					sizes.set(handle, bytesOf(description));
+				}
 				return handle;
 			},
 			gpu_view: (texture) => handles.push(handles[texture].createView()) - 1,
 			gpu_destroy(handle) {
 				handles[handle].destroy?.(); // Views have nothing to destroy.
 				handles[handle] = null;
+				sizes.delete(handle);
 			},
 			gpu_write: (buffer, offset, at, length) => device.queue.writeBuffer(handles[buffer], offset, wasm.memory.buffer, at, length * 4),
 			gpu_write_words: (buffer, at, length) => device.queue.writeBuffer(handles[buffer], 0, wasm.memory.buffer, at, length * 2),
@@ -166,7 +171,7 @@ async function start() {
 			held("KeyE", "Space") - held("KeyQ"),
 			held("ShiftLeft", "ShiftRight") ? 4 : 1,
 		);
-		stats.frame(now - last, performance.now() - began, wasm.memory.buffer.byteLength);
+		stats.frame(now - last, performance.now() - began, wasm.memory.buffer.byteLength, sizes);
 		last = now;
 		requestAnimationFrame(draw);
 	});
@@ -267,6 +272,14 @@ async function flyThru({ length, setUp, draw, idle, stats }) {
 	);
 }
 
+const megabytes = (bytes) => (bytes / 2 ** 20).toFixed(0);
+
+/** What a buffer or texture takes up, from its description. The driver may round up or compress. */
+function bytesOf({ size, format, sampleCount = 1 }) {
+	const pixel = { rgba16float: 8, depth32float: 4, rgba8unorm: 4, depth16unorm: 2 };
+	return Array.isArray(size) ? size.reduce((a, b) => a * b) * pixel[format] * sampleCount : size;
+}
+
 /** The panel that ` shows and hides, and /?stats opens for phones. It measures nothing while hidden. */
 function createStats(device, timed) {
 	const panel = document.querySelector("#stats");
@@ -357,11 +370,12 @@ function createStats(device, timed) {
 			gpu.push(spent.total);
 			return spent;
 		},
-		frame(elapsed, busy, memory) {
+		frame(elapsed, busy, memory, sizes) {
 			if (shown) {
 				frames.push(elapsed);
 				cpu.push(busy);
 				if (performance.now() - since > 500) {
+					const held = [...sizes.values()].reduce((sum, bytes) => sum + bytes, 0);
 					panel.textContent = [
 						`${(1000 / mean(frames)).toFixed(0)} fps`,
 						`frame  ${mean(frames).toFixed(1)} ms, worst ${Math.max(...frames).toFixed(1)}`,
@@ -370,7 +384,9 @@ function createStats(device, timed) {
 						`draws  ${draws}`,
 						`tris   ${(triangles / 1e6).toFixed(2)} M`,
 						`size   ${canvas.width} × ${canvas.height}, ${((100 * canvas.width) / canvas.clientWidth / Math.min(devicePixelRatio, 2)).toFixed(0)}%`,
-						`wasm   ${(memory / 2 ** 20).toFixed(0)} MB`,
+						`memory ${megabytes(memory + held)} MB`,
+						`  gpu  ${megabytes(held)} MB`,
+						`  wasm ${megabytes(memory)} MB`,
 					].join("\n");
 					[frames, cpu, gpu, since] = [[], [], [], performance.now()];
 				}
@@ -404,7 +420,8 @@ function listen(wasm, world, grid, travel) {
 		const x = event.clientX - drag.x;
 		const y = event.clientY - drag.y;
 		drag = { x: event.clientX, y: event.clientY, moved: drag.moved + Math.hypot(x, y) };
-		wasm.world_look(world, x / canvas.clientWidth, y / canvas.clientHeight);
+		const way = event.pointerType === "touch" ? -1 : 1; // A finger pulls the scene along, a mouse turns the camera.
+		wasm.world_look(world, (way * x) / canvas.clientWidth, (way * y) / canvas.clientHeight);
 	});
 	canvas.addEventListener("pointerup", (event) => {
 		if (drag && drag.moved < 6) {

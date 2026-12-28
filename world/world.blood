@@ -24,6 +24,8 @@ pub struct World {
     velocity: math.Vec3
     time: f32
     aspect: f32
+    /// Pixels from top to bottom.
+    height: f32
     /// 0 to 1 for each landmark, easing towards 1 while the pointer is on it.
     glow: [f32; 3]
     hovered: i32
@@ -230,6 +232,9 @@ fn push4(mut out: Vec<f32>, v: math.Vec3, w: f32) {
     for f in [v.x, v.y, v.z, w] { out.push(f) }
 }
 
+/// Metres of wall across a pixel past which its rooms and reflections are too small to miss.
+const PLAIN_PIXEL: f32 = 0.8
+
 fn World.views(w: World) -> Views {
     let c = w.camera()
     let view = math.Mat4.look_to_rh(w.eye, c.forward, math.Vec3.Y)
@@ -240,6 +245,7 @@ fn World.views(w: World) -> Views {
     let close_light = math.Mat4.look_at_rh(close.add(SUN.scale(2000.0)), close, math.Vec3.Y)
     Views {
         eye: w.eye
+        plain_from: PLAIN_PIXEL * w.height / (2.0f32 * c.tan_y)
         camera: math.Mat4.perspective_infinite_reverse_rh(2.0f32 * std.f32.atan(c.tan_y), w.aspect, 1.0).mul(view)
         far_light: math.Mat4.orthographic_rh_zo(-3200.0, 3200.0, -1150.0, 1150.0, 1000.0, 9000.0).mul(light)
         near_light: math.Mat4.orthographic_rh_zo(-NEAR_REACH, NEAR_REACH, -420.0, 420.0, 100.0, 3900.0).mul(close_light)
@@ -254,7 +260,7 @@ fn World.frame_data(w: World, views: Views) -> Vec<f32> {
     push_mat(mut out, views.far_light)
     push_mat(mut out, views.near_light)
     push4(mut out, w.eye, w.time)
-    push4(mut out, c.right.scale(c.tan_x), 0.0)
+    push4(mut out, c.right.scale(c.tan_x), views.plain_from)
     push4(mut out, c.up.scale(c.tan_y), 0.0)
     push4(mut out, c.forward, 0.0)
     push4(mut out, SUN.normalize_or_zero(), 0.0)
@@ -270,6 +276,7 @@ fn start_view(gpu: Resources) -> World {
         velocity: math.Vec3.ZERO
         time: 0.0
         aspect: 1.6
+        height: 900.0
         glow: [0.0, 0.0, 0.0]
         hovered: -1
         shadowed: 0
@@ -306,6 +313,7 @@ pub fn resize(mut w: World, width: u32, height: u32) needs { Gpu } {
     }
     w.gpu.targets = create_targets(w.gpu, width, height)
     w.aspect = width.to_f32() / height.to_f32()
+    w.height = height.to_f32()
 }
 
 /// Turn the way a drag goes, given in fractions of the canvas: drag right to look right.

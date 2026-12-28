@@ -61,6 +61,8 @@ pub struct Pipelines {
     tree_near: u32
     /// One for each kind of surface.
     city: [u32; 4]
+    /// Walls too far off to show their rooms.
+    far_walls: u32
     blocks: u32
     trees: u32
     cars: u32
@@ -133,6 +135,7 @@ fn texture(width: u32, height: u32, format: str, samples: u32, usage: u32) -> u3
 fn sees(slot: u32, what: str) -> str { "{\"binding\":$slot,\"visibility\":2,$what}" }
 fn holds(slot: u32, id: u32) -> str { "{\"binding\":$slot,\"resource\":{\"ref\":$id}}" }
 
+const EVERYWHERE: f32 = 1.0e10
 const HDR: str = "{\"format\":\"rgba16float\"}"
 const DEEP: str = "\"texture\":{\"sampleType\":\"depth\"}"
 const FLAT: str = "\"texture\":{}"
@@ -251,6 +254,7 @@ fn create_resources(mesh: Mesh, fine: Mesh, first_frame: [f32], mut tiles: [Tile
                 pipeline(with_baked, "$city_vertex,${fragment_part(shader, "lake_fs", HDR)},$solid}")
                 pipeline(with_baked, "$city_vertex,${fragment_part(shader, "steel_fs", HDR)},$solid}")
             ]
+            far_walls: pipeline(with_baked, "$city_vertex,\"fragment\":{\"module\":{\"ref\":$shader},\"entryPoint\":\"wall_fs\",\"constants\":{\"FAR\":1},\"targets\":[$HDR]},$solid}")
             blocks: pipeline(with_baked, "${vertex_part(shader, "block_vs", "{\"arrayStride\":8,\"attributes\":[${attribute(0, 0, "uint16x4")}]}")},${fragment_part(shader, "block_fs", HDR)},$solid}")
             trees: pipeline(with_baked, "${vertex_part(shader, "tree_vs", each_tree)},${fragment_part(shader, "tree_fs", HDR)},$solid,\"alphaToCoverageEnabled\":true}")
             cars: pipeline(with_baked, "${vertex_part(shader, "car_vs", each_tree)},${fragment_part(shader, "car_fs", HDR)},$solid}")
@@ -275,7 +279,7 @@ fn create_resources(mesh: Mesh, fine: Mesh, first_frame: [f32], mut tiles: [Tile
 
 /// For before there is a device, and for tests.
 const NO_GPU: Resources = Resources {
-    pipelines: Pipelines { far_shadow: 0, near_shadow: 0, tree_far: 0, tree_near: 0, city: [0; 4], blocks: 0, trees: 0, cars: 0, backdrop: 0, shrink: 0, bloom: 0, present: 0 }
+    pipelines: Pipelines { far_shadow: 0, near_shadow: 0, tree_far: 0, tree_near: 0, city: [0; 4], far_walls: 0, blocks: 0, trees: 0, cars: 0, backdrop: 0, shrink: 0, bloom: 0, present: 0 }
     targets: NO_TARGETS
     vertices: 0, trees: 0, cars: 0, frame: 0, frame_group: 0, far_view: 0, near_view: 0, baked_group: 0, post_layout: 0, smooth: 0
 }
@@ -305,6 +309,8 @@ fn create_targets(r: Resources, width: u32, height: u32) -> Targets needs { Gpu 
 @derive(Copy)
 struct Views {
     eye: math.Vec3
+    /// How far off walls turn plain.
+    plain_from: f32
     camera: math.Mat4
     far_light: math.Mat4
     near_light: math.Mat4
@@ -315,7 +321,7 @@ fn cast_shadows(r: Resources, view: u32, city: u32, trees: u32, tiles: [Tile], s
     Gpu.set_bind_group(0, r.frame_group)
     Gpu.set_pipeline(city)
     Gpu.set_vertex_buffer(0, r.vertices)
-    for kind in 0..KINDS { draw_city(r, tiles, seen, kind) }
+    for kind in 0..KINDS { draw_city(tiles, seen, kind, 0.0, EVERYWHERE) }
     Gpu.set_pipeline(trees)
     Gpu.set_vertex_buffer(0, r.trees)
     for (i, _) in seen {
@@ -325,9 +331,11 @@ fn cast_shadows(r: Resources, view: u32, city: u32, trees: u32, tiles: [Tile], s
     Gpu.end_pass()
 }
 
-/// Draw one kind of surface in the tiles in view, nearest first. Far ones go without their small things.
-fn draw_city(r: Resources, tiles: [Tile], seen: [(u32, f32)], kind: u64) needs { Gpu } {
+/// Draw one kind of surface in the tiles that are `from` to `to` metres off, nearest first.
+/// Far ones go without their small things.
+fn draw_city(tiles: [Tile], seen: [(u32, f32)], kind: u64, from: f32, to: f32) needs { Gpu } {
     for (i, far) in seen {
+        if far < from || far >= to { continue }
         let p = tiles[i.to_u64()].parts[kind]
         let count = p.count + (if far < FINE_REACH { p.fine } else { 0 })
         if count > 0 { Gpu.draw(count, 1, p.first, 0) }
@@ -349,8 +357,10 @@ fn render(r: Resources, frame: [f32], tiles: [Tile], blocks: [Blocks], views: Vi
     Gpu.set_vertex_buffer(0, r.vertices)
     for kind in 0..KINDS {
         Gpu.set_pipeline(r.pipelines.city[kind])
-        draw_city(r, tiles, seen, kind)
+        draw_city(tiles, seen, kind, 0.0, if kind == WALLS { views.plain_from } else { EVERYWHERE })
     }
+    Gpu.set_pipeline(r.pipelines.far_walls)
+    draw_city(tiles, seen, WALLS, views.plain_from, EVERYWHERE)
     draw_blocks(r, blocks, sides)
     Gpu.set_pipeline(r.pipelines.cars)
     Gpu.set_vertex_buffer(0, r.cars)
