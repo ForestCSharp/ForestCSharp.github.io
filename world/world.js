@@ -27,6 +27,9 @@ async function start() {
 	let reading = null; // The GPU times of the latest frame, once they arrive.
 	let encoder = null;
 	let pass = null;
+	const entries = new Map(); // The vertex shader of each pipeline, to tell /?flythru what is drawn.
+	let left = []; // The vertex shaders whose draws it leaves out.
+	let skipping = false;
 
 	let wasm;
 	const text = (at, length) => new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, at, length));
@@ -43,7 +46,12 @@ async function start() {
 	const map = unzip("/world/city.bin.gz");
 	const { instance } = await WebAssembly.instantiateStreaming(fetch("/world/world.wasm"), {
 		env: {
-			gpu_create: (kind, kindLength, at, length) => handles.push(device[text(kind, kindLength)](describe(at, length))) - 1,
+			gpu_create(kind, kindLength, at, length) {
+				const description = describe(at, length);
+				const handle = handles.push(device[text(kind, kindLength)](description)) - 1;
+				entries.set(handle, description.vertex?.entryPoint);
+				return handle;
+			},
 			gpu_view: (texture) => handles.push(handles[texture].createView()) - 1,
 			gpu_destroy(handle) {
 				handles[handle].destroy?.(); // Views have nothing to destroy.
@@ -57,10 +65,16 @@ async function start() {
 				const description = describe(at, length);
 				pass = encoder.beginRenderPass({ ...description, ...stats.pass(description.label) });
 			},
-			gpu_set_pipeline: (pipeline) => pass.setPipeline(handles[pipeline]),
+			gpu_set_pipeline(pipeline) {
+				skipping = left.includes(entries.get(pipeline));
+				pass.setPipeline(handles[pipeline]);
+			},
 			gpu_set_bind_group: (slot, group) => pass.setBindGroup(slot, handles[group]),
 			gpu_set_vertex_buffer: (slot, buffer) => pass.setVertexBuffer(slot, handles[buffer]),
 			gpu_draw: (vertices, instances, firstVertex, firstInstance) => {
+				if (skipping) {
+					return;
+				}
 				pass.draw(vertices, instances, firstVertex, firstInstance);
 				stats.draw((vertices * instances) / 3);
 			},
@@ -119,9 +133,12 @@ async function start() {
 	const settled = addRing(unzip, allocate, wasm, world).catch(console.error);
 	if (new URLSearchParams(location.search).has("flythru")) {
 		await settled;
-		fit(1); // Always all of it, or runs could not be compared.
 		await flyThru({
 			length: wasm.world_flythru_length(),
+			setUp(scale, without) {
+				fit(scale);
+				left = without;
+			},
 			draw(seconds) {
 				wasm.world_flythru(world, seconds);
 				wasm.world_frame(world, ...grid, 0, 0, 0, 0, 0, 1);
@@ -130,6 +147,7 @@ async function start() {
 			idle: () => device.queue.onSubmittedWorkDone(),
 			stats,
 		});
+		left = [];
 	}
 
 	let last = performance.now();
@@ -169,30 +187,52 @@ async function addRing(unzip, allocate, wasm, world) {
 /**
  * The benchmark behind /?flythru. Every run draws the same frames, one straight after another:
  * waiting for the display would let the GPU slow its clock and blur the timings.
+ * Then it flies again, faster, leaving something out each time to find what the scene pass spends.
  */
-async function flyThru({ length, draw, idle, stats }) {
+async function flyThru({ length, setUp, draw, idle, stats }) {
 	const RATE = 60;
+	const PARTS = { city: "scene_vs", ring: "block_vs", trees: "tree_vs", cars: "car_vs" };
+	const TESTS = [
+		["all", 1, []],
+		["half size", 0.5, []],
+		...Object.entries(PARTS).map(([name, entry]) => [`no ${name}`, 1, [entry]]),
+		["only sky", 1, Object.values(PARTS)],
+		["all again", 1, []], // Slower than the first "all" means the device is getting hot.
+	];
 	const LEGS = ["lake", "shore", "river", "loop"];
 	const middle = (list, part = 0.5) => list.toSorted((a, b) => a - b)[Math.floor((list.length - 1) * part)];
-	const frames = [];
-	stats.record(true);
-	for (let i = -60; i <= length * RATE; i++) {
-		const began = performance.now();
-		const reading = draw(Math.max(i, 0) / RATE);
-		const cpu = performance.now() - began;
-		const passes = await reading;
-		await idle();
-		if (i >= 0) {
-			// The first second only warms up. Without GPU timers, the wait for the frame has to do.
-			frames.push({ cpu, passes, gpu: passes?.total ?? performance.now() - began });
+	/** Draw every `step`th frame. The first second only warms up. */
+	const fly = async (step) => {
+		const frames = [];
+		for (let i = -60; i <= length * RATE; i += step) {
+			const began = performance.now();
+			const reading = draw(Math.max(i, 0) / RATE);
+			const cpu = performance.now() - began;
+			const passes = await reading;
+			await idle();
+			if (i >= 0) {
+				// Without GPU timers, the wait for the frame has to do.
+				frames.push({ cpu, passes, gpu: passes?.total ?? performance.now() - began });
+			}
 		}
+		return frames;
+	};
+	stats.record(true);
+	setUp(1, []); // Always all of it, or runs could not be compared.
+	const size = `${canvas.width}x${canvas.height}`;
+	const frames = await fly(1);
+	const tests = {};
+	for (const [name, scale, without] of TESTS) {
+		stats.show(`flythru, now testing: ${name}`);
+		setUp(scale, without);
+		tests[name] = middle((await fly(6)).map((frame) => frame.passes?.scene ?? frame.gpu));
 	}
 	stats.record(false);
 
 	const gpu = frames.map((frame) => frame.gpu);
 	const names = [...new Set(frames.flatMap((frame) => Object.keys(frame.passes ?? {})))].filter((name) => name !== "total");
 	const result = {
-		size: `${canvas.width}x${canvas.height}`,
+		size,
 		frames: frames.length,
 		timer: frames[0].passes ? "gpu" : "wall clock",
 		mean: gpu.reduce((sum, value) => sum + value, 0) / gpu.length,
@@ -204,9 +244,10 @@ async function flyThru({ length, draw, idle, stats }) {
 		// Of the frames that have the pass.
 		passes: Object.fromEntries(names.map((name) => [name, middle(frames.flatMap((frame) => frame.passes?.[name] ?? []))])),
 		redraws: frames.filter((frame) => frame.passes?.shadows).length,
+		tests,
 	};
 	console.log("flythru", JSON.stringify(result, (_, value) => (typeof value === "number" ? Math.round(value * 100) / 100 : value)));
-	const row = ([name, value]) => `${name.padEnd(9)}${value.toFixed(2)} ms`;
+	const row = ([name, value]) => `${name.padEnd(10)}${value.toFixed(2)} ms`;
 	const { mean, median, p95, worst, cpu } = result;
 	stats.show(
 		[
@@ -219,6 +260,9 @@ async function flyThru({ length, draw, idle, stats }) {
 			"",
 			...Object.entries(result.passes).map(row),
 			`shadows redrawn in ${result.redraws} frames`,
+			"",
+			"the scene pass, with parts left out",
+			...Object.entries(tests).map(row),
 		].join("\n"),
 	);
 }
