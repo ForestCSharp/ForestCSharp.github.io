@@ -1,0 +1,74 @@
+namespace world
+
+/// Draw fewer pixels while the device cannot keep up, and more again when it can.
+@repr(C)
+@derive(Copy)
+pub struct Pace {
+    /// Which of `SCALES` is in use.
+    level: u32
+    /// The second being watched: its length, its frames, and how many of them were late.
+    time: f32
+    frames: u32
+    late: u32
+    /// Seconds without trouble, and how many to wait for before trying a higher resolution.
+    smooth: f32
+    patience: f32
+    /// 1 while a higher resolution is on trial.
+    trying: u32
+    /// Seconds a frame took when full resolution was last too slow.
+    full: f32
+    /// Seconds left of leaving it alone, because fewer pixels did not help.
+    rest: f32
+}
+
+/// Each has half the pixels of the one before.
+const SCALES: [f32; 3] = [1.0, 0.7, 0.5]
+/// Slower than 45 a second is late. A display that shows 50 or 60 never is.
+const LATE: f32 = 0.022
+const PATIENCE: f32 = 10.0
+const NEW_PACE: Pace = Pace { level: 0, time: 0.0, frames: 0, late: 0, smooth: 0.0, patience: PATIENCE, trying: 0, full: 0.0, rest: 0.0 }
+
+/// Note a frame that took `dt` seconds.
+fn Pace.note(mut p: Pace, dt: f32) {
+    // A tab in the background goes without frames, which says nothing about its speed.
+    p.time += std.f32.min(dt, 0.5)
+    p.frames += 1
+    if dt > LATE { p.late += 1 }
+    if p.time < 1.0 || p.frames < 8 { return }
+    let time = p.time
+    let each = time / p.frames.to_f32()
+    let slow = p.late * 2 > p.frames
+    p.time = 0.0
+    p.frames = 0
+    p.late = 0
+    p.rest = std.f32.max(p.rest - time, 0.0)
+    if !slow {
+        p.smooth += time
+        if p.smooth > 3.0 { p.trying = 0 }
+        if p.level > 0 && p.smooth > p.patience {
+            p.level -= 1
+            p.smooth = 0.0
+            p.trying = 1
+        }
+        return
+    }
+    p.smooth = 0.0
+    if p.trying == 1 { p.patience = std.f32.min(p.patience * 2.0, 300.0) }
+    p.trying = 0
+    if p.rest > 0.0 { return }
+    if p.level == 0 { p.full = each }
+    if p.level.to_u64() + 1 < SCALES.len() {
+        p.level += 1
+    } else if each > p.full * 0.9 {
+        // Something else holds it back, such as a phone saving power. Be sharp instead.
+        p.level = 0
+        p.rest = 60.0
+    }
+}
+
+/// Note how long the last frame took, in seconds. Answers how much of the full resolution to draw.
+@export("world_pace")
+pub fn pace(mut w: World, dt: f32) -> f32 {
+    w.pace.note(dt)
+    SCALES[w.pace.level.to_u64()]
+}

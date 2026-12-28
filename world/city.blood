@@ -257,7 +257,7 @@ const ADDED: u64 = 700000
 fn build_city(data: [u16], mut grid: [f32]) -> (Mesh, Mesh) {
     for h in mut grid { h = 0.0 }
     let count = data[0].to_u64() + data[1].to_u64() * 65536
-    let m = Mesh { data: Vec.with_capacity((count + 40000) * VERTEX_FLOATS), trees: [], cars: [] }
+    let m = Mesh { data: Vec.with_capacity((count + 55000) * VERTEX_FLOATS), trees: [], cars: [] }
     let fine = Mesh { data: Vec.with_capacity(ADDED * VERTEX_FLOATS), trees: [], cars: [] }
     let far: f32 = 60000.0
     m.quad(v3(-far, 0.0, -far), v3(far, 0.0, -far), v3(far, 0.0, far), v3(-far, 0.0, far), paint(WATER, 0, 0))
@@ -282,6 +282,7 @@ fn build_city(data: [u16], mut grid: [f32]) -> (Mesh, Mesh) {
     }
     hancock(mut m, mut grid)
     wheel(mut m, mut grid)
+    bean(mut m, mut grid)
     (m, fine)
 }
 

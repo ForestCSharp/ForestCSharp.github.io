@@ -174,3 +174,96 @@ test "skipping tiles never hides a corner that is on screen" {
         assert on_screen > 5000
     }
 }
+
+test "the Bean has its real size, stands on the plaza and has room to walk under" {
+    let grid = empty_grid()
+    let m = Mesh { data: [], trees: [], cars: [] }
+    bean(mut m, mut grid)
+    let (low, high) = (m.data[1], m.data[1])
+    for i in 0..m.data.len() / VERTEX_FLOATS {
+        low = std.f32.min(low, m.data[i * VERTEX_FLOATS + 1])
+        high = std.f32.max(high, m.data[i * VERTEX_FLOATS + 1])
+    }
+    assert std.f32.abs(low - BEAN.y) < 0.01 && std.f32.abs(high - BEAN.y - 10.0) < 0.01
+    // The parts meet, and the arch clears the ground from east to west.
+    for i in 0..8u64 {
+        let turn = i.to_f32()
+        assert bean_point(1, turn, 1.0).sub(bean_point(2, turn, 0.0)).length() < 0.01
+        assert bean_point(2, turn, 1.0).sub(bean_point(3, turn, 0.0)).length() < 0.01
+    }
+    assert bean_point(2, 0.0, 1.0).y > BEAN.y + 3.6
+    assert !is_clear(grid, BEAN.add(v3(0.0, 8.0, 0.0)))
+}
+
+test "blocks unpack to where they stand" {
+    // One tile: a square with a fan for a roof, then a triangle with its own faces.
+    let at: u16 = 30 * 64 + 33
+    let data: [u16; 30] = [at, 51, 0, 2,
+        4, 130, 5, 1, 1250, 1250, 25, 0, 0, 25, 65511, 0,
+        3, 230, 6, 0, 0, 100, 25, 0, 0, 25, 1, 0, 1, 2]
+    let r = Reader { at: 0 }
+    let out: Vec<u16> = []
+    let points: Vec<math.Vec2> = []
+    let (number, box) = read_blocks(mut r, data, mut out, mut points)
+    assert number == at.to_u32() && r.at == 30
+    assert out.len() == 51 * 4 && box.count == 51
+    // The first corner is at its tile's corner, 1 km east and 2 km north of the origin.
+    assert out[0] == 10000 && out[1] == 10000
+    assert std.f32.abs(box.low.x - 1000.0) < 0.1 && std.f32.abs(box.low.z + 2000.0) < 0.1
+    assert std.f32.abs(box.high.x - 1010.0) < 0.1 && std.f32.abs(box.high.y - 23.0) < 0.1
+    // Roofs have the top bit set, walls do not.
+    assert out[3] == 5 && out[24 * 4 + 3] == 5 + 32768 && out[24 * 4 + 2] == 130
+    // Ground is a roof without walls.
+    data[1] = 27
+    data[5] = 31
+    r.at = 0
+    out.clear()
+    let (_, flat) = read_blocks(mut r, data, mut out, mut points)
+    assert out.len() == (6 + 21) * 4 && flat.count == 27 && out[2] == 31
+}
+
+/// Run for `seconds` on a device that needs `cost` seconds a frame at full resolution, of which
+/// `fixed` does not depend on it, behind a display that refreshes 60 times a second.
+fn run_pace(mut p: Pace, seconds: f32, cost: f32, fixed: f32) {
+    let t: f32 = 0.0
+    while t < seconds {
+        let scale = SCALES[p.level.to_u64()]
+        let took = fixed + (cost - fixed) * scale * scale
+        let dt = std.f32.max(std.f32.ceil(took * 60.0 - 0.01), 1.0) / 60.0
+        p.note(dt)
+        t += dt
+    }
+}
+
+test "resolution follows what the device can draw" {
+    // Fast enough: never touched, not by a hitch or a spell in the background either.
+    let p = NEW_PACE
+    run_pace(mut p, 20.0, 0.008, 0.001)
+    p.note(0.2)
+    p.note(90.0)
+    run_pace(mut p, 20.0, 0.008, 0.001)
+    assert p.level == 0
+
+    // Too many pixels: down one step, and it seldom looks up from there.
+    run_pace(mut p, 5.0, 0.028, 0.001)
+    assert p.level == 1
+    let blurs: u32 = 0
+    for _ in 0..600u64 {
+        let before = p.level
+        run_pace(mut p, 1.0, 0.028, 0.001)
+        if p.level < before { blurs += 1 }
+    }
+    assert blurs >= 1 && blurs <= 8
+
+    // Far too many: all the way down, and back up once the load is gone.
+    p = NEW_PACE
+    run_pace(mut p, 10.0, 0.060, 0.001)
+    assert p.level == 2
+    run_pace(mut p, 60.0, 0.008, 0.001)
+    assert p.level == 0
+
+    // Held to 30 a second by something else: full resolution, not a blur for nothing.
+    p = NEW_PACE
+    run_pace(mut p, 20.0, 0.033, 0.033)
+    assert p.level == 0 && p.rest > 0.0
+}

@@ -1,0 +1,105 @@
+namespace world
+
+// The city around the detailed map, as plain blocks. data/build_blocks.py makes the file.
+// It is too far off to cast shadows, show in reflections or be flown into.
+
+/// Tiles a kilometre square and `BLOCKS_ACROSS` to a row, from `BLOCKS_GRID` east and south.
+const BLOCKS_TILE: f32 = 1000.0
+const BLOCKS_ACROSS: u32 = 64
+const BLOCKS_GRID: f32 = -32000.0
+/// Points are measured from this far outside a tile's corner.
+const BLOCKS_SPILL: f32 = 500.0
+const BLOCKS_STEP: f32 = 0.4
+/// Anything lower, in decimetres, is ground and has no walls.
+const BLOCKS_FLAT: u64 = 40
+/// shortcut: room for the ring, raise it to about 900 for the whole city.
+const BLOCKS_MOST: u64 = 200
+
+/// One tile on the GPU, with a box around it.
+@repr(C)
+@derive(Copy)
+pub struct Blocks {
+    box: Tile
+    buffer: u32
+    /// Its number, from which the shader knows where it is.
+    at: u32
+}
+
+const NO_BLOCKS: Blocks = Blocks { box: NO_TILE, buffer: 0, at: 0 }
+
+/// Four words a corner: x and z in 5 cm from the spill's corner, y in 10 cm, and the colour
+/// with the top bit set on a roof.
+fn block_corner(mut out: Vec<u16>, p: math.Vec2, y: u64, color: u64) {
+    out.push((p.x * 20.0 + 0.5).to_u16())
+    out.push((p.y * 20.0 + 0.5).to_u16())
+    out.push(y.to_u16())
+    out.push(color.to_u16())
+}
+
+/// Read the next tile's corners into `out`. Answers its number and a box around it.
+fn read_blocks(mut r: Reader, data: [u16], mut out: Vec<u16>, mut points: Vec<math.Vec2>) -> (u32, Tile) {
+    let at = r.next(data).to_u32()
+    let low = r.next(data)
+    let t = NO_TILE
+    t.count = (low + r.next(data) * 65536).to_u32()
+    let corner = v3((at % BLOCKS_ACROSS).to_f32(), 0.0, (at / BLOCKS_ACROSS).to_f32()).scale(BLOCKS_TILE).add(v3(BLOCKS_GRID - BLOCKS_SPILL, 0.0, BLOCKS_GRID - BLOCKS_SPILL))
+    let last = math.Vec2.ZERO
+    let solids = r.next(data)
+    for _ in 0..solids {
+        let n = r.next(data)
+        let top = r.next(data)
+        let color = r.next(data)
+        let fan = r.next(data) == 1
+        points.clear()
+        r.points(data, n, BLOCKS_STEP, mut last, mut points)
+        for i in 0..(if top < BLOCKS_FLAT { 0 } else { n }) {
+            let (a, b) = (points[i], points[(i + 1) % n])
+            block_corner(mut out, a, 29, color)
+            block_corner(mut out, b, 29, color)
+            block_corner(mut out, b, top, color)
+            block_corner(mut out, a, 29, color)
+            block_corner(mut out, b, top, color)
+            block_corner(mut out, a, top, color)
+        }
+        for p in points {
+            t.hold(corner.add(v3(p.x, 2.9, p.y)), 0.0)
+            t.hold(corner.add(v3(p.x, top.to_f32() * 0.1, p.y)), 0.0)
+        }
+        let faces = if fan { n - 2 } else { r.next(data) }
+        for i in 0..faces {
+            for k in 0..3u64 {
+                let p = if !fan { r.next(data) } else if k == 0 { 0u64 } else { i + k }
+                block_corner(mut out, points[p], top, color + 32768)
+            }
+        }
+    }
+    (at, t)
+}
+
+/// Add the tile that starts at `from`. Answers where the next one starts, or 0 when there is none.
+/// One at a time, so that the page can draw in between.
+@export("world_add_blocks")
+pub fn add_blocks(mut w: World, data: [u16], from: u32) -> u32 needs { Gpu } {
+    let r = Reader { at: from.to_u64() }
+    let points: Vec<math.Vec2> = []
+    let corners: Vec<u16> = []
+    for i in 0..BLOCKS_MOST {
+        if w.blocks[i].buffer != 0 { continue }
+        let (at, box) = read_blocks(mut r, data, mut corners, mut points)
+        let buffer = create("createBuffer", "{\"size\":${corners.len() * 2},\"usage\":$VERTEX_USAGE}")
+        Gpu.write_words(buffer, corners)
+        w.blocks[i] = Blocks { box, buffer, at }
+        return if r.at < data.len() { r.at.to_u32() } else { 0 }
+    }
+    0
+}
+
+fn draw_blocks(r: Resources, blocks: [Blocks], sides: [math.Vec4; 5]) needs { Gpu } {
+    Gpu.set_pipeline(r.pipelines.blocks)
+    for b in blocks {
+        if b.buffer == 0 { break }
+        if !b.box.in_view(sides) { continue }
+        Gpu.set_vertex_buffer(0, b.buffer)
+        Gpu.draw(b.box.count, 1, 0, b.at)
+    }
+}

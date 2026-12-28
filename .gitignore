@@ -3,3 +3,4 @@
 .playwright-mcp/
 world/city.bin
 world/data/.cache/
+world/data/__pycache__/

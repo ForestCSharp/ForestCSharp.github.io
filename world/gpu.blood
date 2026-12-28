@@ -9,6 +9,7 @@ extern service Gpu {
     fn destroy(handle: u32) = "gpu_destroy";
     /// `offset` is in bytes.
     fn write(buffer: u32, offset: u32, data: [f32]) = "gpu_write";
+    fn write_words(buffer: u32, data: [u16]) = "gpu_write_words";
     fn begin_pass(desc: [u8]) = "gpu_begin_pass";
     fn set_pipeline(pipeline: u32) = "gpu_set_pipeline";
     fn set_bind_group(slot: u32, group: u32) = "gpu_set_bind_group";
@@ -59,6 +60,7 @@ pub struct Pipelines {
     tree_far: u32
     tree_near: u32
     scene: u32
+    blocks: u32
     trees: u32
     cars: u32
     backdrop: u32
@@ -240,6 +242,7 @@ fn create_resources(mesh: Mesh, fine: Mesh, first_frame: [f32], mut tiles: [Tile
             tree_far: pipeline(alone, "${vertex_part(shader, "tree_far_vs", each_tree)},$casts")
             tree_near: pipeline(alone, "${vertex_part(shader, "tree_near_vs", each_tree)},$casts")
             scene: pipeline(with_baked, "${vertex_part(shader, "scene_vs", corners)},${fragment_part(shader, "scene_fs", HDR)},$solid}")
+            blocks: pipeline(with_baked, "${vertex_part(shader, "block_vs", "{\"arrayStride\":8,\"attributes\":[${attribute(0, 0, "uint16x4")}]}")},${fragment_part(shader, "block_fs", HDR)},$solid}")
             trees: pipeline(with_baked, "${vertex_part(shader, "tree_vs", each_tree)},${fragment_part(shader, "tree_fs", HDR)},$solid,\"alphaToCoverageEnabled\":true}")
             cars: pipeline(with_baked, "${vertex_part(shader, "car_vs", each_tree)},${fragment_part(shader, "car_fs", HDR)},$solid}")
             backdrop: pipeline(with_baked, "${vertex_part(shader, "backdrop_vs", "")},${fragment_part(shader, "backdrop_fs", HDR)},\"depthStencil\":{\"format\":\"depth32float\",\"depthWriteEnabled\":false,\"depthCompare\":\"greater-equal\"},\"multisample\":{\"count\":4}")
@@ -263,7 +266,7 @@ fn create_resources(mesh: Mesh, fine: Mesh, first_frame: [f32], mut tiles: [Tile
 
 /// For before there is a device, and for tests.
 const NO_GPU: Resources = Resources {
-    pipelines: Pipelines { far_shadow: 0, near_shadow: 0, tree_far: 0, tree_near: 0, scene: 0, trees: 0, cars: 0, backdrop: 0, shrink: 0, bloom: 0, present: 0 }
+    pipelines: Pipelines { far_shadow: 0, near_shadow: 0, tree_far: 0, tree_near: 0, scene: 0, blocks: 0, trees: 0, cars: 0, backdrop: 0, shrink: 0, bloom: 0, present: 0 }
     targets: NO_TARGETS
     vertices: 0, trees: 0, cars: 0, frame: 0, frame_group: 0, far_view: 0, near_view: 0, baked_group: 0, post_layout: 0, smooth: 0
 }
@@ -323,7 +326,7 @@ fn draw_city(r: Resources, tiles: [Tile], seen: [(u32, f32)]) needs { Gpu } {
 }
 
 /// Draw a frame. The sun and the city hold still, so each shadow map lasts until it is moved.
-fn render(r: Resources, frame: [f32], tiles: [Tile], views: Views, far_shadows: bool, near_shadows: bool) needs { Gpu } {
+fn render(r: Resources, frame: [f32], tiles: [Tile], blocks: [Blocks], views: Views, far_shadows: bool, near_shadows: bool) needs { Gpu } {
     Gpu.write(r.frame, 0, frame)
     if far_shadows { cast_shadows(r, r.far_view, r.pipelines.far_shadow, r.pipelines.tree_far, tiles, visible(tiles, sides_of(views.far_light), views.eye)) }
     if near_shadows { cast_shadows(r, r.near_view, r.pipelines.near_shadow, r.pipelines.tree_near, tiles, visible(tiles, sides_of(views.near_light), views.eye)) }
@@ -332,9 +335,11 @@ fn render(r: Resources, frame: [f32], tiles: [Tile], views: Views, far_shadows: 
     begin("scene", "{\"view\":{\"ref\":${t.color_view}},\"resolveTarget\":{\"ref\":${t.light_view}},\"loadOp\":\"clear\",\"storeOp\":\"discard\"}", "{\"view\":{\"ref\":${t.depth_view}},\"depthClearValue\":0,\"depthLoadOp\":\"clear\",\"depthStoreOp\":\"discard\"}")
     Gpu.set_bind_group(0, r.frame_group)
     Gpu.set_bind_group(1, r.baked_group)
-    let seen = visible(tiles, sides_of(views.camera), views.eye)
+    let sides = sides_of(views.camera)
+    let seen = visible(tiles, sides, views.eye)
     Gpu.set_pipeline(r.pipelines.scene)
     draw_city(r, tiles, seen)
+    draw_blocks(r, blocks, sides)
     Gpu.set_pipeline(r.pipelines.cars)
     Gpu.set_vertex_buffer(0, r.cars)
     for (i, far) in seen {

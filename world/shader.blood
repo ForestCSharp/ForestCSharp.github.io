@@ -281,7 +281,10 @@ fn tint_of(paint: u32) -> vec3f {
 
 @fragment fn top_fs(v: Varying) -> @location(0) vec4f {
   let style = v.paint >> 21u;
-  if (style == 0u) { return vec4f(0.02, 0.05, 0.06, 1.0); }
+  if (style == 0u) {
+    if ((v.paint & 63u) > 0u) { discard; } // The Bean must not find itself in its own reflections.
+    return vec4f(0.02, 0.05, 0.06, 1.0);
+  }
   if (style == 1u) { return vec4f(ground((v.paint >> 6u) & 0x7fffu, v.world, 4.0).albedo, 1.0); }
   return vec4f(tint_of(v.paint), 1.0);
 }
@@ -732,6 +735,47 @@ fn water(world: vec3f, dir: vec3f, far: f32) -> vec3f {
   return mix(body, seen, fresnel) + SUN * glint(n, dir, clamp(0.16 + sqrt(sigma) * 0.75, 0.16, 0.6), 0.02);
 }
 
+const BEAN = vec3f(137.6, 3.03, 257.1);
+
+// The parts of the Bean as `bean_point` in landmarks.blood makes them: 0 on the surface and
+// more outside it. The direction it grows in is the normal, smooth where triangles are not.
+fn bean(p: vec3f, part: u32) -> f32 {
+  let e = p.xz / vec2f(6.4, 10.0);
+  let reach = max(length(e), 0.001);
+  let arch = 3.7 * pow(e.x / reach, 2.0);
+  if (part == 1u) { return reach * reach + pow((p.y - 5.2) / 4.8, 2.0) - 1.0; }
+  if (part == 2u) { return pow((reach - 0.72) / 0.28, 2.0) + pow((5.2 - p.y) / (5.2 - arch), 2.0) - 1.0; }
+  return mix(arch, 8.2, smoothstep(0.0, 1.0, 1.0 - reach / 0.72)) - p.y;
+}
+
+// Polished steel, without a seam.
+fn bean_light(world: vec3f, dir: vec3f, far: f32, part: u32, turn: f32) -> vec3f {
+  let p = world - BEAN;
+  let e = vec2f(0.05, 0.0);
+  let n = normalize(vec3f(bean(p + e.xyy, part) - bean(p - e.xyy, part),
+                          bean(p + e.yxy, part) - bean(p - e.yxy, part),
+                          bean(p + e.yyx, part) - bean(p - e.yyx, part)));
+  let steel = mix(vec3f(0.78, 0.79, 0.80), vec3f(1.0), pow(1.0 - max(dot(n, -dir), 0.0), 5.0));
+  var r = reflect(dir, n);
+  var bounced = vec3f(1.0);
+  if (part == 3u && r.y > -0.1) { // Off the far side of the hollow, and down.
+    r = normalize(vec3f(r.x, -abs(r.y) - 0.1, r.z));
+    bounced = steel;
+  }
+  let down = -p.y / min(r.y, -0.0001);
+  if (down > 60.0 || r.y >= 0.0) {
+    let spark = SUN * sunlit(world, n, turn) * 26.0 * smoothstep(0.9988, 0.9998, dot(r, f.sun.xyz));
+    return (mirrored(world, r) + spark) * steel * bounced;
+  }
+  // The map from above is too coarse for the paving underfoot.
+  let q = world + r * down;
+  let up = vec3f(0.0, 1.0, 0.0);
+  let around = textureSampleLevel(top_color, smooth_sampler, (q.xz - MAP_MIN) / MAP_SIZE, 0.0).rgb;
+  let albedo = mix(ground(3u, q, (far + down * 4.0) * 0.0015).albedo, around, smoothstep(14.0, 24.0, distance(q.xz, BEAN.xz)));
+  let covered = mix(0.25, 1.0, smoothstep(0.5, 1.5, length((q.xz - BEAN.xz) / vec2f(6.4, 10.0))));
+  return albedo * diffuse_light(q, up, open_sky(q, up) * covered, sunlit(q, up, turn)) * steel * bounced;
+}
+
 @fragment fn scene_fs(v: Varying) -> @location(0) vec4f {
   let away = v.world - f.eye.xyz;
   let far = length(away);
@@ -749,7 +793,10 @@ fn water(world: vec3f, dir: vec3f, far: f32) -> vec3f {
   let style = v.paint >> 21u;
   let seed = f32(v.paint & 63u);
   let tint = tint_of(v.paint);
-  if (style == 0u) { return vec4f(hazed(water(v.world, dir, far), dir, far), 1.0); }
+  if (style == 0u) {
+    if (seed > 0.0) { return vec4f(hazed(bean_light(v.world, dir, far, v.paint & 63u, turn), dir, far), 1.0); }
+    return vec4f(hazed(water(v.world, dir, far), dir, far), 1.0);
+  }
 
   let shade = select(0.0, sunlit(v.world, n, turn * 6.28), dot(n, f.sun.xyz) > 0.0);
   let open = open_sky(v.world, n);
@@ -884,6 +931,42 @@ struct Car {
 struct SkyVarying {
   @builtin(position) clip: vec4f,
   @location(0) dir: vec3f,
+}
+
+// ---- Blocks beyond the detailed map: blocks.blood packs their corners ----
+
+struct Block {
+  @builtin(position) clip: vec4f,
+  @location(0) world: vec3f,
+  @location(1) @interpolate(flat) color: vec3f,
+}
+
+@vertex fn block_vs(@location(0) corner: vec4u, @builtin(instance_index) at: u32) -> Block {
+  let tile = vec2f(f32(at % 64u), f32(at / 64u)) * 1000.0 - 32500.0;
+  let p = vec3f(tile.x + f32(corner.x) * 0.05, f32(corner.z) * 0.1, tile.y + f32(corner.y) * 0.05);
+  let tint = tint_of((corner.w & 0x7fffu) << 6u);
+  var color = tint;
+  if (corner.w > 0x7fffu && corner.z > 40u) { // Tar and gravel on the roofs. Lower down is ground.
+    color = mix(vec3f(0.17, 0.155, 0.14), vec3f(0.34, 0.32, 0.29), hash(vec2f(vec2u(corner.w, at))));
+  }
+  return Block(f.view_proj * vec4f(p, 1.0), p, color);
+}
+
+@fragment fn block_fs(v: Block) -> @location(0) vec4f {
+  let away = v.world - f.eye.xyz;
+  let far = length(away);
+  let dir = away / far;
+  var n = normalize(cross(dpdx(v.world), dpdy(v.world)));
+  n = select(n, -n, dot(n, dir) > 0.0);
+  let shade = select(0.0, 1.0, dot(n, f.sun.xyz) > 0.0);
+  var color = v.color;
+  if (abs(n.y) < 0.5) {
+    // Windows, which fade to their average with distance. Chicago's walls run along the compass.
+    let along = select(v.world.x, v.world.z, abs(n.x) > abs(n.z));
+    let size = far * length(f.up.xyz) / 400.0;
+    color = mix(color, vec3f(0.03, 0.035, 0.04), 0.85 * stripes(along / 3.1, size / 3.1, 0.55) * stripes(v.world.y / 3.6, size / 3.6, 0.55));
+  }
+  return vec4f(hazed(color * diffuse_light(v.world, n, 0.8, shade), dir, far), 1.0);
 }
 
 @vertex fn backdrop_vs(@builtin(vertex_index) i: u32) -> SkyVarying {

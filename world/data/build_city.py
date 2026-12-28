@@ -32,6 +32,8 @@ from shapely.ops import linemerge, polygonize, split, unary_union
 
 SOUTH, WEST, NORTH, EAST = 41.848, -87.668, 41.926, -87.590
 ORIGIN = 41.885, -87.625
+# How far out build_blocks.py goes.
+RING = 41.808, -87.722, 41.962, -87.570
 OVERTURE = "2026-12-16.0"
 STEP = 0.2
 
@@ -45,10 +47,10 @@ cache.mkdir(exist_ok=True)
 
 # Download
 
-def overpass(name, query, out="geom"):
+def overpass(name, query, out="geom", bounds=(SOUTH, WEST, NORTH, EAST)):
     path = cache / f"{name}.json"
     if not path.exists():
-        text = f"[out:json][timeout:140][bbox:{SOUTH},{WEST},{NORTH},{EAST}];({query});out {out} qt;"
+        text = f"[out:json][timeout:140][bbox:{",".join(map(str, bounds))}];({query});out {out} qt;"
         request = urllib.request.Request("https://overpass-api.de/api/interpreter",
             urllib.parse.urlencode({"data": text}).encode(), {"User-Agent": "city-model-build/1.0"})
         path.write_bytes(urllib.request.urlopen(request, timeout=180).read())
@@ -119,6 +121,11 @@ def area(element):
     def close(lines):
         return unary_union(list(polygonize(unary_union(lines)))) if lines else Polygon()
     return valid(close(rings["outer"]).difference(close(rings["inner"])))
+
+
+def square(south, west, north, east):
+    (x0, z0), (x1, z1) = metres([{"lat": south, "lon": west}, {"lat": north, "lon": east}])
+    return box(x0, z1, x1, z0)
 
 
 def tags(element):
@@ -300,21 +307,31 @@ def paint_roads(roads, inner):
 
 # Build
 
+def beyond():
+    """The ground around the detailed map, out to the haze, and the parks of the ring."""
+    found = overpass("ring", 'way[natural=water];relation[natural=water];way[waterway=riverbank];way[leisure~"^(park|golf_course)$"];relation[leisure=park];way[landuse=cemetery];relation[landuse=cemetery];', bounds=RING)
+    shapes = [(tags(e), area(e)) for e in found]
+    lake = unary_union([a for t, a in shapes if t.get("name") == "Lake Michigan"])
+    assert lake.area > 1e9, "the lake did not close"
+    wet = unary_union([a for t, a in shapes if a.area > 2500 and (t.get("natural") == "water" or t.get("waterway") == "riverbank")])
+    dry = box(-28000, -28000, 28000, 28000).difference(wet.simplify(3)).difference(square(SOUTH, WEST, NORTH, EAST))
+    parks = unary_union([a for t, a in shapes if a.area > 2500 and ("leisure" in t or "landuse" in t)])
+    return dry, parks
+
+
 def main():
-    inner = box((WEST - ORIGIN[1]) * EAST_METRES, (NORTH - ORIGIN[0]) * SOUTH_METRES,
-                (EAST - ORIGIN[1]) * EAST_METRES, (SOUTH - ORIGIN[0]) * SOUTH_METRES)
+    inner = square(SOUTH, WEST, NORTH, EAST)
     land = overpass("land", 'way[natural=water];relation[natural=water];way[waterway=riverbank];way[natural=coastline];way[leisure~"^(park|garden|pitch|marina|stadium)$"];relation[leisure=park];way[natural=beach];relation[natural=beach];way[man_made~"^(pier|breakwater|groyne)$"];relation[man_made=pier];')
     lines = overpass("roads", 'way[highway~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|motorway_link|trunk_link|primary_link|secondary_link)$"];way[railway~"^(rail|subway|light_rail)$"];')
     everything = overpass("buildings", 'way[building];relation[building];way["building:part"];relation["building:part"];')
     lawns = overpass("green", 'way[landuse~"^(grass|recreation_ground|cemetery|village_green|flowerbed)$"];relation[landuse~"^(grass|recreation_ground)$"];way[natural~"^(wood|scrub|grassland)$"];way[leisure=golf_course];')
+    squares = overpass("squares", 'way[highway=pedestrian][area=yes];relation[highway=pedestrian][type=multipolygon];')
     trees = overpass("trees", "node[natural=tree];", "skel")
     heights, storeys = overture_heights(), city_storeys()
 
     # Ground: each square metre belongs to one surface, so nothing flickers.
     def pick(test):
         return unary_union([a for a in (area(e) for e in land if test(tags(e))) if not a.is_empty])
-    lake = pick(lambda t: t.get("name") == "Lake Michigan")
-    assert lake.area > 1e9, "the lake did not close"
     water = unary_union([p for p in polygons(pick(lambda t: t.get("natural") == "water" or t.get("waterway") == "riverbank")) if p.area > 600])
     jetties = [a for e in land if tags(e).get("man_made") in ("pier", "breakwater", "groyne")
                for a in [area(e) if tags(e)["man_made"] == "pier" or not area(e).is_empty
@@ -346,13 +363,13 @@ def main():
     track = track.intersection(dry).difference(street)
     sand = pick(lambda t: t.get("natural") == "beach").intersection(dry).difference(street)
     lawn = unary_union([a for a in map(area, lawns) if not a.is_empty])
-    green = pick(lambda t: t.get("leisure") in ("park", "garden", "pitch")).union(lawn).intersection(dry).difference(unary_union([street, track, sand])).simplify(0.4)
+    squares = unary_union([a for a in map(area, squares) if not a.is_empty])
+    green = pick(lambda t: t.get("leisure") in ("park", "garden", "pitch")).union(lawn).intersection(dry).difference(unary_union([street, track, sand, squares])).simplify(0.4)
     paved = dry.difference(unary_union([street, track, sand, green]))
     for shape, kind in (street, STREET), (track, RAIL), (sand, SAND), (green, PARK), (paved, PAVED), (track.intersection(water).difference(street), RAIL):
         ground(shape, kind)
     # The shore beyond the detailed map, out to the haze.
-    far = box(-28000, -28000, 28000, 28000).difference(lake.simplify(25)).difference(inner)
-    ground(far, FAR, 1.0, 14000)
+    ground(beyond()[0], FAR, 1.0, 14000)
     # Quays, bridge decks and the elevated tracks.
     concrete = unhex("#8f8c86")
     for p in tiles(dry.simplify(0.4), 1400):
@@ -475,4 +492,5 @@ def main():
     print("vertices", expanded, "bytes", out.stat().st_size)
 
 
-main()
+if __name__ == "__main__":
+    main()

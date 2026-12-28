@@ -32,7 +32,9 @@ pub struct World {
     /// The middle of the nearby shadow map.
     near: math.Vec2
     flight: Flight
+    pace: Pace
     tiles: [Tile; 286]
+    blocks: [Blocks; 200]
     gpu: Resources
 }
 
@@ -273,7 +275,9 @@ fn start_view(gpu: Resources) -> World {
         shadowed: 0
         near: math.Vec2.ZERO
         flight: Flight { from: math.Vec3.ZERO, yaw: 0.0, pitch: 0.0, time: 0.0, length: 0.0, cruise: 0.0, place: 0 }
+        pace: NEW_PACE
         tiles: [NO_TILE; 286]
+        blocks: [NO_BLOCKS; 200]
         gpu
     }
 }
@@ -407,7 +411,7 @@ pub fn frame(mut w: World, grid: [f32], dt: f32, motion: f32, ahead: f32, aside:
     let moved = w.shadowed == 0 || near.x != w.near.x || near.y != w.near.y
     w.near = near
     let views = w.views()
-    render(w.gpu, w.frame_data(views), w.tiles, views, w.shadowed == 0, moved)
+    render(w.gpu, w.frame_data(views), w.tiles, w.blocks, views, w.shadowed == 0, moved)
     w.shadowed = 1
     for i in 0..3u64 {
         match w.project(label_point(PLACES[i])) {

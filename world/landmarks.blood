@@ -105,6 +105,47 @@ fn regis_wall(mut m: Mesh, a: math.Vec2, b: math.Vec2, middle: math.Vec2, top: f
     }
 }
 
+/// The Bean, properly Cloud Gate: the middle of its outline on the map, and half its width and length.
+const BEAN: math.Vec3 = math.Vec3 { x: 137.6, y: 3.03, z: 257.1 }
+const BEAN_REACH: math.Vec2 = math.Vec2 { x: 6.4, y: 10.0 }
+
+/// A point on the Bean, `t` of the way through one of its three parts: 1 is the dome, 2 curls
+/// in from the widest line to the rim, and 3 is the hollow beneath, up to its navel.
+/// The shader's `bean` is the same shape as a formula.
+fn bean_point(part: u32, turn: f32, t: f32) -> math.Vec3 {
+    let (x, z) = (std.f32.cos(turn), std.f32.sin(turn))
+    // The arch, highest to the east and west and down to the ground at the two ends.
+    let arch = 3.7f32 * x * x
+    let angle = t * std.f32.PI * 0.5
+    let (reach, y) = match part {
+        1 => (std.f32.sin(angle), 5.2f32 + 4.8 * std.f32.cos(angle))
+        2 => (0.72f32 + 0.28 * std.f32.cos(angle), 5.2f32 - (5.2f32 - arch) * std.f32.sin(angle))
+        _ => (0.72f32 * (1.0f32 - t), std.f32.lerp(arch, 8.2, std.f32.smoothstep(0.0, 1.0, t)))
+    }
+    BEAN.add(v3(x * reach * BEAN_REACH.x, y, z * reach * BEAN_REACH.y))
+}
+
+fn bean(mut m: Mesh, mut grid: [f32]) {
+    let sides: u64 = 72
+    let rows: u64 = 10
+    for part in 1..4u32 {
+        // Water with a seed: the shader makes a mirror of it.
+        let steel = paint(WATER, 0, part)
+        for i in 0..sides {
+            let a = i.to_f32() / sides.to_f32() * std.f32.TAU
+            let b = (i + 1).to_f32() / sides.to_f32() * std.f32.TAU
+            for j in 0..rows {
+                let t = j.to_f32() / rows.to_f32()
+                let u = (j + 1).to_f32() / rows.to_f32()
+                m.quad(bean_point(part, a, t), bean_point(part, b, t), bean_point(part, b, u), bean_point(part, a, u), steel)
+            }
+        }
+    }
+    for x in [-5.0f32, 0.0, 5.0] {
+        raise_edge(mut grid, math.Vec2.new(BEAN.x + x, BEAN.z - 8.0), math.Vec2.new(BEAN.x + x, BEAN.z + 8.0), BEAN.y + 10.0)
+    }
+}
+
 const WHEEL_RADIUS: f32 = 28.5
 
 /// A point on the rim, `x` metres out from its middle plane.

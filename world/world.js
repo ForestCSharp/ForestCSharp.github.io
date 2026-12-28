@@ -33,12 +33,14 @@ async function start() {
 	const describe = (at, length) =>
 		JSON.parse(text(at, length), (_, value) => (value && typeof value === "object" && "ref" in value ? handles[value.ref] : value));
 
-	const map = fetch("/world/city.bin.gz").then((response) => {
+	const unzip = async (path) => {
+		const response = await fetch(path);
 		if (!response.ok) {
-			throw new Error(`The map request failed with ${response.status}.`);
+			throw new Error(`The request for ${path} failed with ${response.status}.`);
 		}
-		return new Response(response.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
-	});
+		return new Uint8Array(await new Response(response.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+	};
+	const map = unzip("/world/city.bin.gz");
 	const { instance } = await WebAssembly.instantiateStreaming(fetch("/world/world.wasm"), {
 		env: {
 			gpu_create: (kind, kindLength, at, length) => handles.push(device[text(kind, kindLength)](describe(at, length))) - 1,
@@ -48,6 +50,7 @@ async function start() {
 				handles[handle] = null;
 			},
 			gpu_write: (buffer, offset, at, length) => device.queue.writeBuffer(handles[buffer], offset, wasm.memory.buffer, at, length * 4),
+			gpu_write_words: (buffer, at, length) => device.queue.writeBuffer(handles[buffer], 0, wasm.memory.buffer, at, length * 2),
 			gpu_begin_pass(at, length) {
 				encoder ??= device.createCommandEncoder();
 				handles[0] = context.getCurrentTexture().createView();
@@ -86,7 +89,7 @@ async function start() {
 		}
 		return at;
 	};
-	const city = new Uint8Array(await map);
+	const city = await map;
 	const world = allocate(wasm.world_size());
 	const grid = [allocate(wasm.world_grid_len() * 4), wasm.world_grid_len()]; // A slice: address and length.
 	const cityAt = allocate(city.length);
@@ -98,15 +101,25 @@ async function start() {
 	const keys = listen(wasm, world, grid, travel);
 
 	const limit = device.limits.maxTextureDimension2D;
-	new ResizeObserver(() => {
-		const scale = Math.min(devicePixelRatio, 2);
-		canvas.width = Math.min(Math.round(canvas.clientWidth * scale), limit);
-		canvas.height = Math.min(Math.round(canvas.clientHeight * scale), limit);
-		wasm.world_resize(world, canvas.width, canvas.height);
-	}).observe(canvas);
+	/** Size the picture, at `scale` of full resolution. Draw straight after, because resizing clears it. */
+	const fit = (scale) => {
+		const full = Math.min(devicePixelRatio, 2);
+		const ratio = Math.max(full * scale, Math.min(full, 0.7)); // Coarser than this is hard to look at.
+		const width = Math.min(Math.round(canvas.clientWidth * ratio), limit);
+		const height = Math.min(Math.round(canvas.clientHeight * ratio), limit);
+		if (width !== canvas.width || height !== canvas.height) {
+			canvas.width = width;
+			canvas.height = height;
+			wasm.world_resize(world, width, height);
+		}
+	};
 
 	document.body.classList.add("is-live");
+	// The rest of the city turns up tile by tile, nothing waits for it.
+	const settled = addRing(unzip, allocate, wasm, world).catch(console.error);
 	if (new URLSearchParams(location.search).has("flythru")) {
+		await settled;
+		fit(1); // Always all of it, or runs could not be compared.
 		await flyThru({
 			length: wasm.world_flythru_length(),
 			draw(seconds) {
@@ -123,10 +136,12 @@ async function start() {
 	requestAnimationFrame(function draw(now) {
 		const held = (...codes) => Number(!popup.open && codes.some((code) => keys.has(code)));
 		const began = performance.now();
+		const elapsed = (now - last) / 1000;
+		fit(wasm.world_pace(world, elapsed));
 		wasm.world_frame(
 			world,
 			...grid,
-			(now - last) / 1000,
+			elapsed,
 			still.matches ? 0 : 1,
 			held("KeyW", "ArrowUp") - held("KeyS", "ArrowDown"),
 			held("KeyD", "ArrowRight") - held("KeyA", "ArrowLeft"),
@@ -137,6 +152,18 @@ async function start() {
 		last = now;
 		requestAnimationFrame(draw);
 	});
+}
+
+async function addRing(unzip, allocate, wasm, world) {
+	const ring = await unzip("/world/ring.bin.gz");
+	const at = allocate(ring.length);
+	new Uint8Array(wasm.memory.buffer).set(ring, at);
+	let next = 0;
+	do {
+		next = wasm.world_add_blocks(world, at, ring.length / 2, next);
+		await new Promise(requestAnimationFrame);
+	} while (next);
+	wasm.blood_free(at, ring.length);
 }
 
 /**
@@ -416,6 +443,9 @@ function listen(wasm, world, grid, travel) {
 	return keys;
 }
 
+// Kept as text: Markdeep can rebuild a page's <head> late, which would drop a link's load event.
+const pageStyle = fetch("/world/page.css").then((response) => (response.ok ? response.text() : "")).catch(() => "");
+
 /** Show a page over the world. The browser's Back button closes it. */
 function openPage(href) {
 	if (popup.open) {
@@ -425,22 +455,11 @@ function openPage(href) {
 	const frame = document.createElement("iframe");
 	frame.title = "Page";
 	frame.name = "page-frame"; // The links in the popup's bar open here.
-	frame.addEventListener("load", () => {
+	frame.addEventListener("load", async () => {
 		for (const link of popup.querySelectorAll("nav a")) {
 			// A blog post counts as part of the blog.
 			const here = frame.contentWindow.location.pathname.split("/")[1] === link.pathname.split("/")[1];
 			link.toggleAttribute("aria-current", here);
-		}
-		const show = () => frame.classList.add("is-loaded");
-		if (frame.contentDocument.querySelector('link[href*="markdeep_theme"]')) {
-			const style = document.createElement("link");
-			style.rel = "stylesheet";
-			style.href = "/world/page.css";
-			style.addEventListener("load", show);
-			style.addEventListener("error", show);
-			frame.contentDocument.head.append(style);
-		} else {
-			show(); // The print version of the resume keeps its own look.
 		}
 		// Hide the next page until it is styled too.
 		frame.contentWindow.addEventListener("pagehide", () => frame.classList.remove("is-loaded"));
@@ -464,6 +483,16 @@ function openPage(href) {
 				link.rel = "noopener";
 			}
 		});
+		const page = frame.contentDocument;
+		// The print version of the resume keeps its own look.
+		if (page.querySelector('link[href*="markdeep_theme"]')) {
+			const style = document.createElement("style");
+			style.textContent = await pageStyle;
+			page.head.append(style);
+		}
+		if (page === frame.contentDocument) {
+			frame.classList.add("is-loaded");
+		}
 	});
 	frame.src = href;
 	popup.append(frame);
