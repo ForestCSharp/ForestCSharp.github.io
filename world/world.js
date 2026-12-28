@@ -223,7 +223,7 @@ async function flyThru({ length, draw, idle, stats }) {
 	);
 }
 
-/** The panel that ` shows and hides. It measures nothing while hidden. */
+/** The panel that ` shows and hides, and /?stats opens for phones. It measures nothing while hidden. */
 function createStats(device, timed) {
 	const panel = document.querySelector("#stats");
 	const passes = 8; // A frame has 3, or 4 when the nearby shadows move.
@@ -242,13 +242,19 @@ function createStats(device, timed) {
 	let gpu = [];
 	let since = 0;
 
+	const toggle = () => {
+		shown = panel.togglePopover();
+		panel.textContent = "Measuring…";
+		[frames, cpu, gpu, since] = [[], [], [], performance.now()];
+	};
 	addEventListener("keydown", (event) => {
 		if (event.code === "Backquote" && !event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey) {
-			shown = panel.togglePopover();
-			panel.textContent = "Measuring…";
-			[frames, cpu, gpu, since] = [[], [], [], performance.now()];
+			toggle();
 		}
 	});
+	if (new URLSearchParams(location.search).has("stats")) {
+		toggle();
+	}
 
 	const mean = (list) => list.reduce((sum, value) => sum + value, 0) / list.length;
 	return {
@@ -319,7 +325,7 @@ function createStats(device, timed) {
 						`gpu    ${gpu.length ? `${mean(gpu).toFixed(1)} ms` : "not available"}`,
 						`draws  ${draws}`,
 						`tris   ${(triangles / 1e6).toFixed(2)} M`,
-						`size   ${canvas.width} × ${canvas.height}`,
+						`size   ${canvas.width} × ${canvas.height}, ${((100 * canvas.width) / canvas.clientWidth / Math.min(devicePixelRatio, 2)).toFixed(0)}%`,
 						`wasm   ${(memory / 2 ** 20).toFixed(0)} MB`,
 					].join("\n");
 					[frames, cpu, gpu, since] = [[], [], [], performance.now()];
