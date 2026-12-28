@@ -13,23 +13,33 @@ const FINE_REACH: f32 = 2600.0
 const TREE_MIDDLE: f32 = 650.0
 const TREE_FAR: f32 = 1900.0
 
-/// A run of the vertex buffer, and of the trees and cars, with a box around it all.
+/// A run of the vertex buffer.
+@repr(C)
+@derive(Copy)
+pub struct Part {
+    first: u32
+    count: u32
+    /// Small things follow straight after the rest.
+    fine: u32
+}
+
+const NO_PART: Part = Part { first: 0, count: 0, fine: 0 }
+
+/// What there is to draw in a square, with a box around it all.
 @repr(C)
 @derive(Copy)
 pub struct Tile {
     low: math.Vec3
     high: math.Vec3
-    first: u32
-    count: u32
-    /// Small things follow straight after the rest.
-    fine: u32
+    /// One for each kind of surface.
+    parts: [Part; 4]
     first_tree: u32
     trees: u32
     first_car: u32
     cars: u32
 }
 
-const NO_TILE: Tile = Tile { low: math.Vec3 { x: 1.0e9, y: 1.0e9, z: 1.0e9 }, high: math.Vec3 { x: -1.0e9, y: -1.0e9, z: -1.0e9 }, first: 0, count: 0, fine: 0, first_tree: 0, trees: 0, first_car: 0, cars: 0 }
+const NO_TILE: Tile = Tile { low: math.Vec3 { x: 1.0e9, y: 1.0e9, z: 1.0e9 }, high: math.Vec3 { x: -1.0e9, y: -1.0e9, z: -1.0e9 }, parts: [NO_PART; 4], first_tree: 0, trees: 0, first_car: 0, cars: 0 }
 
 fn tile_at(x: f32, z: f32) -> u64 {
     let col = (x - GRID_X) / TILE
@@ -53,14 +63,17 @@ fn Tile.hold(mut t: Tile, p: math.Vec3, around: f32) {
     t.high = v3(std.f32.max(t.high.x, p.x + around), std.f32.max(t.high.y, p.y), std.f32.max(t.high.z, p.z + around))
 }
 
-/// Where each triangle of a mesh starts, tile by tile, and how many each tile has.
-fn by_tile(data: [f32]) -> (Vec<u32>, Vec<u32>) {
+/// Which run a triangle goes in: those of one tile follow each other, kind by kind.
+fn run_of(data: [f32], at: u64) -> u64 { tile_of(data, at) * KINDS + kind_of(data, at) }
+
+/// Where each triangle of a mesh starts, run by run, and how many each run has.
+fn by_run(data: [f32]) -> (Vec<u32>, Vec<u32>) {
     let size = 3 * VERTEX_FLOATS
     let total = data.len() / size
-    let counts: Vec<u32> = Vec.with_capacity(TILE_COUNT)
-    for _ in 0..TILE_COUNT { counts.push(0) }
-    for i in 0..total { counts[tile_of(data, i * size)] += 1 }
-    let next: Vec<u32> = Vec.with_capacity(TILE_COUNT)
+    let counts: Vec<u32> = Vec.with_capacity(TILE_COUNT * KINDS)
+    for _ in 0..TILE_COUNT * KINDS { counts.push(0) }
+    for i in 0..total { counts[run_of(data, i * size)] += 1 }
+    let next: Vec<u32> = Vec.with_capacity(TILE_COUNT * KINDS)
     let sum: u32 = 0
     for n in counts {
         next.push(sum)
@@ -69,9 +82,9 @@ fn by_tile(data: [f32]) -> (Vec<u32>, Vec<u32>) {
     let order: Vec<u32> = Vec.with_capacity(total)
     for _ in 0..total { order.push(0) }
     for i in 0..total {
-        let t = tile_of(data, i * size)
-        order[next[t].to_u64()] = (i * size).to_u32()
-        next[t] += 1
+        let r = run_of(data, i * size)
+        order[next[r].to_u64()] = (i * size).to_u32()
+        next[r] += 1
     }
     (order, counts)
 }
@@ -89,7 +102,7 @@ fn sort_instances(data: [f32]) -> Vec<f32> {
     out
 }
 
-/// Copy triangles of one tile to the end of `out`, and grow the tile's box around them.
+/// Copy triangles of one run to the end of `out`, and grow the tile's box around them.
 fn gather(data: [f32], order: [u32], from: u64, count: u64, mut out: Vec<f32>, mut t: Tile) {
     for i in from..from + count {
         let at = order[i].to_u64()

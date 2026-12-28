@@ -59,7 +59,8 @@ pub struct Pipelines {
     near_shadow: u32
     tree_far: u32
     tree_near: u32
-    scene: u32
+    /// One for each kind of surface.
+    city: [u32; 4]
     blocks: u32
     trees: u32
     cars: u32
@@ -157,8 +158,8 @@ fn fill(name: str, pipeline: u32, target: str, frame_group: u32, group: u32, lay
 
 /// Write the city tile by tile, so that no second copy of it is ever needed.
 fn upload(city: u32, mesh: Mesh, fine: Mesh, mut tiles: [Tile]) needs { Gpu } {
-    let (order, counts) = by_tile(mesh.data)
-    let (fine_order, fine_counts) = by_tile(fine.data)
+    let (order, counts) = by_run(mesh.data)
+    let (fine_order, fine_counts) = by_run(fine.data)
     let at: u64 = 0
     let fine_at: u64 = 0
     let first: u32 = 0
@@ -166,15 +167,17 @@ fn upload(city: u32, mesh: Mesh, fine: Mesh, mut tiles: [Tile]) needs { Gpu } {
     for i in 0..TILE_COUNT {
         run.clear()
         let t = NO_TILE
-        gather(mesh.data, order, at, counts[i].to_u64(), mut run, mut t)
-        gather(fine.data, fine_order, fine_at, fine_counts[i].to_u64(), mut run, mut t)
-        at += counts[i].to_u64()
-        fine_at += fine_counts[i].to_u64()
-        t.first = first
-        t.count = counts[i] * 3
-        t.fine = fine_counts[i] * 3
-        if run.len() > 0 { Gpu.write(city, first * VERTEX_FLOATS.to_u32() * 4, run) }
-        first += t.count + t.fine
+        let start = first
+        for kind in 0..KINDS {
+            let r = i * KINDS + kind
+            gather(mesh.data, order, at, counts[r].to_u64(), mut run, mut t)
+            gather(fine.data, fine_order, fine_at, fine_counts[r].to_u64(), mut run, mut t)
+            at += counts[r].to_u64()
+            fine_at += fine_counts[r].to_u64()
+            t.parts[kind] = Part { first, count: counts[r] * 3, fine: fine_counts[r] * 3 }
+            first += (counts[r] + fine_counts[r]) * 3
+        }
+        if run.len() > 0 { Gpu.write(city, start * VERTEX_FLOATS.to_u32() * 4, run) }
         tiles[i] = t
     }
 }
@@ -207,6 +210,7 @@ fn create_resources(mesh: Mesh, fine: Mesh, first_frame: [f32], mut tiles: [Tile
     // Depth runs from 1 at the lens to 0 at the horizon, which keeps far walls from flickering.
     let solid = "\"depthStencil\":{\"format\":\"depth32float\",\"depthWriteEnabled\":true,\"depthCompare\":\"greater\"},\"multisample\":{\"count\":4"
     let screen = vertex_part(shader, "screen_vs", "")
+    let city_vertex = vertex_part(shader, "scene_vs", corners)
 
     let far_view = Gpu.view(texture(SHADOW_SIZE, SHADOW_SIZE, "depth16unorm", 1, 20))
     let near_view = Gpu.view(texture(SHADOW_SIZE, SHADOW_SIZE, "depth16unorm", 1, 20))
@@ -241,7 +245,12 @@ fn create_resources(mesh: Mesh, fine: Mesh, first_frame: [f32], mut tiles: [Tile
             near_shadow: pipeline(alone, "${vertex_part(shader, "near_shadow_vs", corners)},$casts")
             tree_far: pipeline(alone, "${vertex_part(shader, "tree_far_vs", each_tree)},$casts")
             tree_near: pipeline(alone, "${vertex_part(shader, "tree_near_vs", each_tree)},$casts")
-            scene: pipeline(with_baked, "${vertex_part(shader, "scene_vs", corners)},${fragment_part(shader, "scene_fs", HDR)},$solid}")
+            city: [
+                pipeline(with_baked, "$city_vertex,${fragment_part(shader, "wall_fs", HDR)},$solid}")
+                pipeline(with_baked, "$city_vertex,${fragment_part(shader, "flat_fs", HDR)},$solid}")
+                pipeline(with_baked, "$city_vertex,${fragment_part(shader, "lake_fs", HDR)},$solid}")
+                pipeline(with_baked, "$city_vertex,${fragment_part(shader, "steel_fs", HDR)},$solid}")
+            ]
             blocks: pipeline(with_baked, "${vertex_part(shader, "block_vs", "{\"arrayStride\":8,\"attributes\":[${attribute(0, 0, "uint16x4")}]}")},${fragment_part(shader, "block_fs", HDR)},$solid}")
             trees: pipeline(with_baked, "${vertex_part(shader, "tree_vs", each_tree)},${fragment_part(shader, "tree_fs", HDR)},$solid,\"alphaToCoverageEnabled\":true}")
             cars: pipeline(with_baked, "${vertex_part(shader, "car_vs", each_tree)},${fragment_part(shader, "car_fs", HDR)},$solid}")
@@ -266,7 +275,7 @@ fn create_resources(mesh: Mesh, fine: Mesh, first_frame: [f32], mut tiles: [Tile
 
 /// For before there is a device, and for tests.
 const NO_GPU: Resources = Resources {
-    pipelines: Pipelines { far_shadow: 0, near_shadow: 0, tree_far: 0, tree_near: 0, scene: 0, blocks: 0, trees: 0, cars: 0, backdrop: 0, shrink: 0, bloom: 0, present: 0 }
+    pipelines: Pipelines { far_shadow: 0, near_shadow: 0, tree_far: 0, tree_near: 0, city: [0; 4], blocks: 0, trees: 0, cars: 0, backdrop: 0, shrink: 0, bloom: 0, present: 0 }
     targets: NO_TARGETS
     vertices: 0, trees: 0, cars: 0, frame: 0, frame_group: 0, far_view: 0, near_view: 0, baked_group: 0, post_layout: 0, smooth: 0
 }
@@ -305,7 +314,8 @@ fn cast_shadows(r: Resources, view: u32, city: u32, trees: u32, tiles: [Tile], s
     begin("shadows", "", deepens(view, 1))
     Gpu.set_bind_group(0, r.frame_group)
     Gpu.set_pipeline(city)
-    draw_city(r, tiles, seen)
+    Gpu.set_vertex_buffer(0, r.vertices)
+    for kind in 0..KINDS { draw_city(r, tiles, seen, kind) }
     Gpu.set_pipeline(trees)
     Gpu.set_vertex_buffer(0, r.trees)
     for (i, _) in seen {
@@ -315,13 +325,12 @@ fn cast_shadows(r: Resources, view: u32, city: u32, trees: u32, tiles: [Tile], s
     Gpu.end_pass()
 }
 
-/// Draw the tiles in view, nearest first. Far ones go without their small things.
-fn draw_city(r: Resources, tiles: [Tile], seen: [(u32, f32)]) needs { Gpu } {
-    Gpu.set_vertex_buffer(0, r.vertices)
+/// Draw one kind of surface in the tiles in view, nearest first. Far ones go without their small things.
+fn draw_city(r: Resources, tiles: [Tile], seen: [(u32, f32)], kind: u64) needs { Gpu } {
     for (i, far) in seen {
-        let t = tiles[i.to_u64()]
-        let count = t.count + (if far < FINE_REACH { t.fine } else { 0 })
-        if count > 0 { Gpu.draw(count, 1, t.first, 0) }
+        let p = tiles[i.to_u64()].parts[kind]
+        let count = p.count + (if far < FINE_REACH { p.fine } else { 0 })
+        if count > 0 { Gpu.draw(count, 1, p.first, 0) }
     }
 }
 
@@ -337,8 +346,11 @@ fn render(r: Resources, frame: [f32], tiles: [Tile], blocks: [Blocks], views: Vi
     Gpu.set_bind_group(1, r.baked_group)
     let sides = sides_of(views.camera)
     let seen = visible(tiles, sides, views.eye)
-    Gpu.set_pipeline(r.pipelines.scene)
-    draw_city(r, tiles, seen)
+    Gpu.set_vertex_buffer(0, r.vertices)
+    for kind in 0..KINDS {
+        Gpu.set_pipeline(r.pipelines.city[kind])
+        draw_city(r, tiles, seen, kind)
+    }
     draw_blocks(r, blocks, sides)
     Gpu.set_pipeline(r.pipelines.cars)
     Gpu.set_vertex_buffer(0, r.cars)

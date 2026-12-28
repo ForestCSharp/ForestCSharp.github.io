@@ -25,6 +25,26 @@ fn paint(style: u32, color: u32, seed: u32) -> f32 {
     ((style << 21) | (color << 6) | (seed & 63)).to_f32()
 }
 
+/// Each kind of surface has its own pixel shader. In one shared by all, every street would pay
+/// for the lake's reflections: WebKit charges for code that is there, whether or not it runs.
+const WALLS: u64 = 0
+const FLAT_THINGS: u64 = 1
+const LAKE: u64 = 2
+const STEEL: u64 = 3
+const KINDS: u64 = 4
+
+/// The kind of a triangle whose first corner starts at `at`.
+fn kind_of(data: [f32], at: u64) -> u64 {
+    let look = data[at + 3].to_u32()
+    let style = look >> 21
+    if style == WATER { return if look & 63 == 0 { LAKE } else { STEEL } }
+    if style == GROUND || style == PLAIN { return FLAT_THINGS }
+    let a = v3(data[at], data[at + 1], data[at + 2])
+    let b = v3(data[at + 6], data[at + 7], data[at + 8])
+    let c = v3(data[at + 12], data[at + 13], data[at + 14])
+    if std.f32.abs(b.sub(a).cross(c.sub(a)).normalize_or_zero().y) < 0.5 { WALLS } else { FLAT_THINGS }
+}
+
 fn rgb(hex: u32) -> u32 {
     ((hex >> 19) & 31) << 10 | ((hex >> 11) & 31) << 5 | ((hex >> 3) & 31)
 }

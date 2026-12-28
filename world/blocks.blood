@@ -41,7 +41,7 @@ fn read_blocks(mut r: Reader, data: [u16], mut out: Vec<u16>, mut points: Vec<ma
     let at = r.next(data).to_u32()
     let low = r.next(data)
     let t = NO_TILE
-    t.count = (low + r.next(data) * 65536).to_u32()
+    t.parts[0].count = (low + r.next(data) * 65536).to_u32()
     let corner = v3((at % BLOCKS_ACROSS).to_f32(), 0.0, (at / BLOCKS_ACROSS).to_f32()).scale(BLOCKS_TILE).add(v3(BLOCKS_GRID - BLOCKS_SPILL, 0.0, BLOCKS_GRID - BLOCKS_SPILL))
     let last = math.Vec2.ZERO
     let solids = r.next(data)
@@ -100,6 +100,6 @@ fn draw_blocks(r: Resources, blocks: [Blocks], sides: [math.Vec4; 5]) needs { Gp
         if b.buffer == 0 { break }
         if !b.box.in_view(sides) { continue }
         Gpu.set_vertex_buffer(0, b.buffer)
-        Gpu.draw(b.box.count, 1, 0, b.at)
+        Gpu.draw(b.box.parts[0].count, 1, 0, b.at)
     }
 }

@@ -147,11 +147,14 @@ test "skipping tiles never hides a corner that is on screen" {
         let grid = empty_grid()
         let (m, _) = build_city(read_city()?, mut grid)
         let tiles: [Tile; 286] = [NO_TILE; 286]
-        let (order, counts) = by_tile(m.data)
+        let (order, counts) = by_run(m.data)
         let from: u64 = 0
         let run: Vec<f32> = []
-        for i in 0..TILE_COUNT {
-            gather(m.data, order, from, counts[i].to_u64(), mut run, mut tiles[i])
+        for i in 0..TILE_COUNT * KINDS {
+            gather(m.data, order, from, counts[i].to_u64(), mut run, mut tiles[i / KINDS])
+            if counts[i] > 0 {
+                assert kind_of(m.data, order[from].to_u64()) == i % KINDS
+            }
             from += counts[i].to_u64()
         }
         // Every triangle is somewhere, once.
@@ -206,7 +209,7 @@ test "blocks unpack to where they stand" {
     let points: Vec<math.Vec2> = []
     let (number, box) = read_blocks(mut r, data, mut out, mut points)
     assert number == at.to_u32() && r.at == 30
-    assert out.len() == 51 * 4 && box.count == 51
+    assert out.len() == 51 * 4 && box.parts[0].count == 51
     // The first corner is at its tile's corner, 1 km east and 2 km north of the origin.
     assert out[0] == 10000 && out[1] == 10000
     assert std.f32.abs(box.low.x - 1000.0) < 0.1 && std.f32.abs(box.low.z + 2000.0) < 0.1
@@ -219,7 +222,7 @@ test "blocks unpack to where they stand" {
     r.at = 0
     out.clear()
     let (_, flat) = read_blocks(mut r, data, mut out, mut points)
-    assert out.len() == (6 + 21) * 4 && flat.count == 27 && out[2] == 31
+    assert out.len() == (6 + 21) * 4 && flat.parts[0].count == 27 && out[2] == 31
 }
 
 /// Run for `seconds` on a device that needs `cost` seconds a frame at full resolution, of which

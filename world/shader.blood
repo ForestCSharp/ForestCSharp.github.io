@@ -339,16 +339,25 @@ fn ambient(n: vec3f) -> vec3f {
   return textureSampleLevel(ambient_map, smooth_sampler, uv, 0.0).rgb;
 }
 
+fn tap(map: texture_depth_2d, uv: vec2f, depth: f32) -> f32 { return textureSampleCompareLevel(map, shadow_sampler, uv, depth); }
+
+// Ten taps in a spiral, turned by `turn`. Written out, because WebKit guards every loop against
+// running forever, which made this one cost a quarter of the frame.
 fn shadow(map: texture_depth_2d, p: vec3f, spread: f32, turn: f32) -> f32 {
   let uv = p.xy * vec2f(0.5, -0.5) + 0.5;
-  let texel = spread / vec2f(textureDimensions(map));
-  var sum = 0.0;
-  for (var i = 0; i < 10; i++) {
-    let a = f32(i) * 2.39996 + turn;
-    let r = sqrt((f32(i) + 0.5) / 10.0);
-    sum += textureSampleCompareLevel(map, shadow_sampler, uv + vec2f(cos(a), sin(a)) * r * texel, p.z);
-  }
-  return sum / 10.0;
+  let c = cos(turn) * spread / f32(textureDimensions(map).x);
+  let s = sin(turn) * spread / f32(textureDimensions(map).x);
+  let spin = mat2x2f(c, s, -s, c);
+  return (tap(map, uv + spin * vec2f(0.2236, 0.0000), p.z)
+    + tap(map, uv + spin * vec2f(-0.2856, 0.2616), p.z)
+    + tap(map, uv + spin * vec2f(0.0437, -0.4981), p.z)
+    + tap(map, uv + spin * vec2f(0.3600, 0.4695), p.z)
+    + tap(map, uv + spin * vec2f(-0.6606, -0.1168), p.z)
+    + tap(map, uv + spin * vec2f(0.6257, -0.3981), p.z)
+    + tap(map, uv + spin * vec2f(-0.2093, 0.7786), p.z)
+    + tap(map, uv + spin * vec2f(-0.3992, -0.7685), p.z)
+    + tap(map, uv + spin * vec2f(0.8660, 0.3162), p.z)
+    + tap(map, uv + spin * vec2f(-0.9009, 0.3719), p.z)) / 10.0;
 }
 
 fn sunlit(world: vec3f, n: vec3f, turn: f32) -> f32 {
@@ -391,63 +400,89 @@ fn glint(n: vec3f, dir: vec3f, rough: f32, f0: f32) -> f32 {
   return a2 / (PI * d * d) * fresnel * nl / (4.0 * (nl * (1.0 - k) + k) * (nv * (1.0 - k) + k)) ;
 }
 
+// A ray on its way through the height map.
+struct March {
+  from_: vec3f,
+  dir: vec3f,
+  before: f32,
+  t: f32,
+  hit: bool,
+}
+
+// Take one step. Answers whether that was the last.
+fn march(m: ptr<function, March>) -> bool {
+  let p = (*m).from_ + (*m).dir * (*m).t;
+  if (p.y > 540.0 && (*m).dir.y > 0.0) { return true; }
+  let at = (p.xz - MAP_MIN) * 0.25;
+  if (any(at < vec2f(0.0)) || any(at >= MAP_SIZE * 0.25)) { return true; }
+  let top = textureLoad(top_depth, vec2i(at), 0) * MAP_TOP;
+  (*m).hit = p.y < top || p.y < 0.0;
+  if ((*m).hit) { return true; }
+  (*m).before = (*m).t;
+  (*m).t *= 1.17;
+  return false;
+}
+
 // What a mirror at `from_` shows: the city, traced through its height map, or the sky.
 fn mirrored(from_: vec3f, dir: vec3f) -> vec3f {
-  var before = 4.0;
-  var t = 8.0;
-  for (var i = 0; i < 34; i++) {
-    let p = from_ + dir * t;
-    if (p.y > 540.0 && dir.y > 0.0) { break; }
-    let at = (p.xz - MAP_MIN) * 0.25;
-    if (any(at < vec2f(0.0)) || any(at >= MAP_SIZE * 0.25)) { break; }
-    let top = textureLoad(top_depth, vec2i(at), 0) * MAP_TOP;
-    if (p.y < top || p.y < 0.0) {
-      // Close in on the wall.
-      var low = before;
-      var high = t;
-      for (var j = 0; j < 4; j++) {
-        let mid = (low + high) * 0.5;
-        let q = from_ + dir * mid;
-        if (q.y < textureLoad(top_depth, vec2i((q.xz - MAP_MIN) * 0.25), 0) * MAP_TOP) { high = mid; } else { low = mid; }
-      }
-      let hit = from_ + dir * low;
-      let color = textureLoad(top_color, vec2i((from_.xz + dir.xz * (high + 1.0) - MAP_MIN) * 0.25), 0).rgb;
-      let floors = 0.55 + 0.45 * smoothstep(0.35, 0.5, abs(fract(hit.y / 3.9) - 0.5));
-      let back = normalize(vec3f(-dir.x, 0.0, -dir.z) + 1e-5);
-      let facing = max(dot(back, f.sun.xyz), 0.0);
-      let lit = (f.far_light * vec4f(hit - dir * 6.0, 1.0)).xyz;
-      let shade = textureSampleCompareLevel(far_shadow, shadow_sampler, lit.xy * vec2f(0.5, -0.5) + 0.5, lit.z - 0.0004);
-      let seen = color * mix(1.0, floors, smoothstep(0.0, 1.0, 300.0 / low)) * (ambient(back) * open_sky(hit, back) + SUN * facing * shade / PI);
-      return hazed(seen, dir, low);
-    }
-    before = t;
-    t *= 1.17;
+  var m = March(from_, dir, 4.0, 8.0, false);
+  // Four steps a turn, because WebKit's guard makes each turn of a loop dear.
+  for (var i = 0; i < 9; i++) {
+    if (march(&m) || march(&m) || march(&m) || march(&m)) { break; }
   }
-  return sky(dir);
+  if (!m.hit) { return sky(dir); }
+  // Close in on the wall.
+  var low = m.before;
+  var high = m.t;
+  for (var j = 0; j < 4; j++) {
+    let mid = (low + high) * 0.5;
+    let q = from_ + dir * mid;
+    if (q.y < textureLoad(top_depth, vec2i((q.xz - MAP_MIN) * 0.25), 0) * MAP_TOP) { high = mid; } else { low = mid; }
+  }
+  let hit = from_ + dir * low;
+  let color = textureLoad(top_color, vec2i((from_.xz + dir.xz * (high + 1.0) - MAP_MIN) * 0.25), 0).rgb;
+  let floors = 0.55 + 0.45 * smoothstep(0.35, 0.5, abs(fract(hit.y / 3.9) - 0.5));
+  let back = normalize(vec3f(-dir.x, 0.0, -dir.z) + 1e-5);
+  let facing = max(dot(back, f.sun.xyz), 0.0);
+  let lit = (f.far_light * vec4f(hit - dir * 6.0, 1.0)).xyz;
+  let shade = textureSampleCompareLevel(far_shadow, shadow_sampler, lit.xy * vec2f(0.5, -0.5) + 0.5, lit.z - 0.0004);
+  let seen = color * mix(1.0, floors, smoothstep(0.0, 1.0, 300.0 / low)) * (ambient(back) * open_sky(hit, back) + SUN * facing * shade / PI);
+  return hazed(seen, dir, low);
+}
+
+struct Smear {
+  sum: vec3f,
+  clear: f32,
+  t: f32,
+}
+
+// Take one step. Answers whether that was the last.
+fn smear(m: ptr<function, Smear>, from_: vec3f, dir: vec3f, spread: f32, light: vec3f) -> bool {
+  let t = (*m).t;
+  let p = from_ + dir * t;
+  let uv = (p.xz - MAP_MIN) / MAP_SIZE;
+  if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || p.y > 600.0 + spread * t) { return true; }
+  let at = vec2i(uv * vec2f(textureDimensions(top_depth)));
+  let top = textureLoad(top_depth, at, 0) * MAP_TOP;
+  if (top > 4.0) {
+    let hit = smoothstep(-spread * t, spread * t, top - p.y);
+    (*m).sum += hazed(textureLoad(top_color, at, 0).rgb * light * 0.7, dir, t) * hit * (*m).clear;
+    (*m).clear *= 1.0 - hit;
+  }
+  (*m).t *= 1.13;
+  return (*m).clear <= 0.03;
 }
 
 // The same for rough water: a cone that widens by `spread`, so towers smear instead of cutting out.
 fn smeared(from_: vec3f, dir: vec3f, spread: f32) -> vec3f {
-  var sum = vec3f(0.0);
-  var clear = 1.0;
-  var t = 12.0;
   let back = normalize(vec3f(-dir.x, 0.0, -dir.z) + 1e-5);
   let light = ambient(back) * 0.7 + SUN * max(dot(back, f.sun.xyz), 0.0) / PI * 0.6;
-  for (var i = 0; i < 40 && clear > 0.03; i++) {
-    let p = from_ + dir * t;
-    let uv = (p.xz - MAP_MIN) / MAP_SIZE;
-    if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || p.y > 600.0 + spread * t) { break; }
-    let at = vec2i(uv * vec2f(textureDimensions(top_depth)));
-    let top = textureLoad(top_depth, at, 0) * MAP_TOP;
-    if (top > 4.0) {
-      let hit = smoothstep(-spread * t, spread * t, top - p.y);
-      sum += hazed(textureLoad(top_color, at, 0).rgb * light * 0.7, dir, t) * hit * clear;
-      clear *= 1.0 - hit;
-    }
-    t *= 1.13;
+  var m = Smear(vec3f(0.0), 1.0, 12.0);
+  for (var i = 0; i < 10; i++) {
+    if (smear(&m, from_, dir, spread, light) || smear(&m, from_, dir, spread, light) || smear(&m, from_, dir, spread, light) || smear(&m, from_, dir, spread, light)) { break; }
   }
   let d = normalize(vec3f(dir.x, max(dir.y, 0.0005), dir.z));
-  return sum + clear * textureSampleLevel(soft_sky, smooth_sampler, vec2f(atan2(d.x, d.z) / (2.0 * PI), sqrt(asin(d.y) / (PI * 0.5))), 0.0).rgb;
+  return m.sum + m.clear * textureSampleLevel(soft_sky, smooth_sampler, vec2f(atan2(d.x, d.z) / (2.0 * PI), sqrt(asin(d.y) / (PI * 0.5))), 0.0).rgb;
 }
 
 fn hazed(color: vec3f, dir: vec3f, far: f32) -> vec3f {
@@ -589,10 +624,7 @@ fn facade(style: u32, tint: vec3f, seed: f32, world: vec3f, dir: vec3f, n: vec3f
   // Mechanical floors on the Sears Tower are louvres, not windows.
   if (style == 5u) {
     let y = world.y - 3.0;
-    for (var i = 0; i < 4; i++) {
-      let band = array<vec2f, 4>(vec2f(113.0, 127.0), vec2f(249.0, 261.0), vec2f(343.0, 356.0), vec2f(419.0, 443.0))[i];
-      if (y > band.x && y < band.y) { pane = 0.0; }
-    }
+    if ((y > 113.0 && y < 127.0) || (y > 249.0 && y < 261.0) || (y > 343.0 && y < 356.0) || (y > 419.0 && y < 443.0)) { pane = 0.0; }
   }
 
   // Each window's own look fades into the average before it is too small to see.
@@ -776,60 +808,88 @@ fn bean_light(world: vec3f, dir: vec3f, far: f32, part: u32, turn: f32) -> vec3f
   return albedo * diffuse_light(q, up, open_sky(q, up) * covered, sunlit(q, up, turn)) * steel * bounced;
 }
 
-@fragment fn scene_fs(v: Varying) -> @location(0) vec4f {
+// What every surface of the city works out first.
+struct Seen {
+  far: f32,
+  dir: vec3f,
+  dx: vec3f,   // How far apart neighbouring pixels are.
+  dy: vec3f,
+  n: vec3f,
+  shade: f32,
+  open: f32,
+}
+
+fn seen_at(v: Varying) -> Seen {
   let away = v.world - f.eye.xyz;
   let far = length(away);
   let dir = away / far;
   let dx = dpdx(v.world);
   let dy = dpdy(v.world);
-  let ax = dpdx(v.along);
-  let ay = dpdy(v.along);
-  let across = abs(ax) + abs(ay);
-  let rise = abs(dx.y) + abs(dy.y);
   var n = normalize(cross(dx, dy));
   n = select(n, -n, dot(n, dir) > 0.0);
-  let turn = hash(v.clip.xy);
+  let shade = select(0.0, sunlit(v.world, n, hash(v.clip.xy) * 6.28), dot(n, f.sun.xyz) > 0.0);
+  return Seen(far, dir, dx, dy, n, shade, open_sky(v.world, n));
+}
 
-  let style = v.paint >> 21u;
-  let seed = f32(v.paint & 63u);
-  let tint = tint_of(v.paint);
-  if (style == 0u) {
-    if (seed > 0.0) { return vec4f(hazed(bean_light(v.world, dir, far, v.paint & 63u, turn), dir, far), 1.0); }
-    return vec4f(hazed(water(v.world, dir, far), dir, far), 1.0);
-  }
+fn surface_light(v: Varying, e: Seen, s: Surface) -> vec3f {
+  return s.albedo * diffuse_light(v.world, e.n, e.open, e.shade * s.sunny) + SUN * e.shade * s.sunny * glint(e.n, e.dir, s.rough, 0.04);
+}
 
-  let shade = select(0.0, sunlit(v.world, n, turn * 6.28), dot(n, f.sun.xyz) > 0.0);
-  let open = open_sky(v.world, n);
-  var s = plain(tint, 0.6, n);
-  let size = max(length(dx.xz), length(dy.xz));
-  if (style == 1u) {
-    let kind = (v.paint >> 6u) & 0x7fffu;
-    if (kind > 6u) { s = road_paint(kind, v.world, v.along, across, size); } else { s = ground(kind, v.world, size); }
-  }
-  else if (style != 4u && abs(n.y) < 0.5) {
-    var tangent = normalize(vec3f(n.z, 0.0, -n.x));
-    // Point it the way `along` grows.
-    tangent *= select(-1.0, 1.0, dot(tangent, dx) * ax + dot(tangent, dy) * ay >= 0.0);
-    s = facade(style, tint, seed, v.world, dir, n, tangent, v.along, across, rise, open, shade, v.top);
-  }
-  else if (style != 4u) { s = roof(tint, seed, v.world, size); }
-
-  var color = s.albedo * diffuse_light(v.world, n, open, shade * s.sunny) + SUN * shade * s.sunny * glint(n, dir, s.rough, 0.04);
-  if (s.glass > 0.0) {
-    let fresnel = s.coating + (1.0 - s.coating) * pow(1.0 - max(dot(s.n, -dir), 0.0), 5.0);
-    let r = reflect(dir, s.n);
-    let seen = mirrored(v.world + n, r);
-    // The sun itself, a little wider than life so it survives the pixel grid.
-    let spark = SUN * shade * 26.0 * smoothstep(0.9988, 0.9998, dot(r, f.sun.xyz));
-    color = mix(color, s.behind * (1.0 - fresnel) + (seen + spark) * fresnel, s.glass);
-  }
-  // The landmarks catch a little more light when pointed at.
+// The landmarks catch a little more light when pointed at.
+fn picked_out(style: u32, glass: f32) -> vec3f {
   var glow = 0.0;
   if (style == 6u) { glow = f.glow.x; }
   if (style == 5u) { glow = f.glow.y; }
   if (style == 7u) { glow = f.glow.z; }
-  color += vec3f(1.0, 0.62, 0.25) * glow * (0.5 + 1.8 * s.glass);
-  return vec4f(hazed(color, dir, far), 1.0);
+  return vec3f(1.0, 0.62, 0.25) * glow * (0.5 + 1.8 * glass);
+}
+
+// One shader for each kind of surface: see `kind_of` in mesh.blood.
+
+@fragment fn wall_fs(v: Varying) -> @location(0) vec4f {
+  let e = seen_at(v);
+  let ax = dpdx(v.along);
+  let ay = dpdy(v.along);
+  let style = v.paint >> 21u;
+  var tangent = normalize(vec3f(e.n.z, 0.0, -e.n.x));
+  // Point it the way `along` grows.
+  tangent *= select(-1.0, 1.0, dot(tangent, e.dx) * ax + dot(tangent, e.dy) * ay >= 0.0);
+  let s = facade(style, tint_of(v.paint), f32(v.paint & 63u), v.world, e.dir, e.n, tangent, v.along, abs(ax) + abs(ay), abs(e.dx.y) + abs(e.dy.y), e.open, e.shade, v.top);
+  var color = surface_light(v, e, s);
+  if (s.glass > 0.0) {
+    let fresnel = s.coating + (1.0 - s.coating) * pow(1.0 - max(dot(s.n, -e.dir), 0.0), 5.0);
+    let r = reflect(e.dir, s.n);
+    let seen = mirrored(v.world + e.n, r);
+    // The sun itself, a little wider than life so it survives the pixel grid.
+    let spark = SUN * e.shade * 26.0 * smoothstep(0.9988, 0.9998, dot(r, f.sun.xyz));
+    color = mix(color, s.behind * (1.0 - fresnel) + (seen + spark) * fresnel, s.glass);
+  }
+  return vec4f(hazed(color + picked_out(style, s.glass), e.dir, e.far), 1.0);
+}
+
+@fragment fn flat_fs(v: Varying) -> @location(0) vec4f {
+  let e = seen_at(v);
+  let across = abs(dpdx(v.along)) + abs(dpdy(v.along));
+  let size = max(length(e.dx.xz), length(e.dy.xz));
+  let style = v.paint >> 21u;
+  var s = plain(tint_of(v.paint), 0.6, e.n);
+  if (style == 1u) {
+    let kind = (v.paint >> 6u) & 0x7fffu;
+    if (kind > 6u) { s = road_paint(kind, v.world, v.along, across, size); } else { s = ground(kind, v.world, size); }
+  } else if (style != 4u) { s = roof(s.albedo, f32(v.paint & 63u), v.world, size); }
+  return vec4f(hazed(surface_light(v, e, s) + picked_out(style, 0.0), e.dir, e.far), 1.0);
+}
+
+@fragment fn lake_fs(v: Varying) -> @location(0) vec4f {
+  let away = v.world - f.eye.xyz;
+  let far = length(away);
+  return vec4f(hazed(water(v.world, away / far, far), away / far, far), 1.0);
+}
+
+@fragment fn steel_fs(v: Varying) -> @location(0) vec4f {
+  let away = v.world - f.eye.xyz;
+  let far = length(away);
+  return vec4f(hazed(bean_light(v.world, away / far, far, v.paint & 63u, hash(v.clip.xy)), away / far, far), 1.0);
 }
 
 @fragment fn tree_fs(v: Tree) -> @location(0) vec4f {
