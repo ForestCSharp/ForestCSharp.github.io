@@ -1,4 +1,4 @@
-const k_places = ["blog", "resume", "about"];
+const k_places = ["resume", "blog", "about"];
 const k_no_place = -1;
 const k_bytes_per_float = 4;
 const k_bytes_per_word = 2;
@@ -11,11 +11,11 @@ const k_tile_budget_milliseconds = 5;
 const k_allocation_alignment = 16;
 const k_max_pixel_ratio = 2;
 const k_min_pixel_ratio = 0.7;
-const k_wasm_url = "/world/world.wasm?v=20261229b";
-const k_skyline_url = "/world/skyline.bin.gz?v=20261229b";
-const k_city_url = "/world/city.bin.gz?v=20261229b";
-const k_ring_url = "/world/ring.bin.gz?v=20261229b";
-const k_page_style_url = "/world/page.css?v=20261229b";
+const k_wasm_url = "/world/world.wasm?v=20261229c";
+const k_skyline_url = "/world/skyline.bin.gz?v=20261229c";
+const k_city_url = "/world/city.bin.gz?v=20261229c";
+const k_ring_url = "/world/ring.bin.gz?v=20261229c";
+const k_page_style_url = "/world/page.css?v=20261229c";
 
 const canvas = document.querySelector("#world");
 const labels = k_places.map((name) => document.querySelector(`[data-place="${name}"]`));
