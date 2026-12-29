@@ -79,6 +79,8 @@ pub struct Pipelines
     shrink: u32
     bloom: u32
     present: u32
+    top_map: u32
+    openness: u32
 }
 
 @repr(C)
@@ -113,6 +115,10 @@ pub struct Resources
     frame_group: u32
     far_shadow_view: u32
     near_shadow_view: u32
+    height_map_view: u32
+    albedo_map_view: u32
+    openness_view: u32
+    height_map_group: u32
     baked_group: u32
     post_layout: u32
     linear_sampler: u32
@@ -212,53 +218,77 @@ fn draw_fullscreen_pass(label: str, pipeline: u32, color_attachment: str, frame_
     Gpu.end_pass()
 }
 
-fn upload_city_by_tile(city_vertices: u32, mesh: Mesh, fine_mesh: Mesh, mut tiles: [Tile]) needs { Gpu }
+const k_plant_vertex_capacity: u32 = 585000
+const k_landmark_vertex_capacity: u32 = 55000
+const k_car_capacity: u32 = 19500
+
+struct CityCapacity
 {
-    let (triangle_order, range_counts) = sort_triangles_by_range(mesh.vertex_data)
-    let (fine_triangle_order, fine_range_counts) = sort_triangles_by_range(fine_mesh.vertex_data)
-    let next_triangle: u64 = 0
-    let next_fine_triangle: u64 = 0
-    let first_vertex: u32 = 0
-    let tile_data: Vec<f32> = []
-    for tile_index in 0..k_tile_count
-    {
-        tile_data.clear()
-        let tile = k_empty_tile
-        let tile_first_vertex = first_vertex
-        for kind in 0..k_kind_count
-        {
-            let range_index = tile_index * k_kind_count + kind
-            let triangle_count = range_counts[range_index]
-            let fine_triangle_count = fine_range_counts[range_index]
-            append_triangles(mesh.vertex_data, triangle_order, next_triangle, triangle_count.to_u64(), mut tile_data, mut tile)
-            append_triangles(fine_mesh.vertex_data, fine_triangle_order, next_fine_triangle, fine_triangle_count.to_u64(), mut tile_data, mut tile)
-            next_triangle += triangle_count.to_u64()
-            next_fine_triangle += fine_triangle_count.to_u64()
-            tile.ranges[kind] = DrawRange { first_vertex, vertex_count: triangle_count * 3, fine_vertex_count: fine_triangle_count * 3 }
-            first_vertex += (triangle_count + fine_triangle_count) * 3
-        }
-        if tile_data.len() > 0
-        {
-            let offset_bytes = tile_first_vertex.to_u64() * k_vertex_float_count * k_bytes_per_float
-            Gpu.write(city_vertices, offset_bytes.to_u32(), tile_data)
-        }
-        tiles[tile_index] = tile
-    }
+    vertex_count: u32
+    tree_count: u32
 }
 
-fn create_resources(mesh: Mesh, fine_mesh: Mesh, first_frame: [f32], mut tiles: [Tile]) -> Resources needs { Gpu }
+fn create_empty_buffer(float_count: u32) -> u32 needs { Gpu }
+{
+    create("createBuffer", "{\"size\":${float_count.to_u64() * k_bytes_per_float},\"usage\":$k_vertex_buffer_usage}")
+}
+
+fn upload_tile(resources: Resources, mut fill: CityFill, mesh: Mesh) -> Tile needs { Gpu }
+{
+    let (tile, sorted_data) = arrange_tile(mesh, fill)
+    let float_bytes = k_bytes_per_float.to_u32()
+    let instance_bytes = k_instance_float_count.to_u32() * float_bytes
+    if sorted_data.len() > 0
+    {
+        Gpu.write(resources.city_vertices, fill.vertex_count * k_vertex_float_count.to_u32() * float_bytes, sorted_data)
+    }
+    if tile.tree_count > 0
+    {
+        Gpu.write(resources.tree_instances, fill.tree_count * instance_bytes, mesh.trees)
+    }
+    if tile.car_count > 0
+    {
+        Gpu.write(resources.car_instances, fill.car_count * instance_bytes, mesh.cars)
+    }
+    fill.vertex_count += (sorted_data.len() / k_vertex_float_count).to_u32()
+    fill.tree_count += tile.tree_count
+    fill.car_count += tile.car_count
+    tile
+}
+
+fn bake_top_map(resources: Resources, tiles: [Tile]) needs { Gpu }
+{
+    begin_pass("bake", color_attachment_json(resources.albedo_map_view), depth_attachment_json(resources.height_map_view, 0))
+    Gpu.set_pipeline(resources.pipelines.top_map)
+    Gpu.set_bind_group(0, resources.frame_group)
+    Gpu.set_vertex_buffer(0, resources.city_vertices)
+    for tile in tiles
+    {
+        let vertex_count: u32 = 0
+        for range in tile.ranges
+        {
+            vertex_count += range.vertex_count + range.fine_vertex_count
+        }
+        if vertex_count > 0
+        {
+            Gpu.draw(vertex_count, 1, tile.ranges[0].first_vertex, 0)
+        }
+    }
+    Gpu.end_pass()
+}
+
+fn bake_openness_layer(resources: Resources, layer: u32) needs { Gpu }
+{
+    draw_fullscreen_pass("bake", resources.pipelines.openness, "{\"view\":{\"ref\":${resources.openness_view}},\"depthSlice\":$layer,\"loadOp\":\"clear\",\"storeOp\":\"store\"}", resources.frame_group, resources.height_map_group, layer)
+}
+
+fn create_resources(capacity: CityCapacity, first_frame: [f32]) -> Resources needs { Gpu }
 {
     let shader_json = std.json.encode(k_shader_source)
     let shader = create("createShaderModule", "{\"code\":$shader_json}")
     let frame_uniforms = create_buffer(first_frame, k_uniform_buffer_usage)
     let frame_layout = create("createBindGroupLayout", "{\"entries\":[{\"binding\":0,\"visibility\":$k_vertex_and_fragment_visibility,\"buffer\":{}}]}")
     let frame_group = create("createBindGroup", "{\"layout\":{\"ref\":$frame_layout},\"entries\":[{\"binding\":0,\"resource\":{\"buffer\":{\"ref\":$frame_uniforms}}}]}")
-    let city_vertex_count = mesh.vertex_count() + fine_mesh.vertex_count()
-    let city_vertices = create("createBuffer", "{\"size\":${city_vertex_count.to_u64() * k_vertex_float_count * k_bytes_per_float},\"usage\":$k_vertex_buffer_usage}")
-    upload_city_by_tile(city_vertices, mesh, fine_mesh, mut tiles)
-    let trees = sort_instances_by_tile(mesh.trees)
-    let cars = sort_instances_by_tile(fine_mesh.cars)
-    assign_instances(trees, cars, mut tiles)
 
     let height_map_layout = create("createBindGroupLayout", "{\"entries\":[${layout_entry_json(3, k_depth_texture_json)}]}")
     let baked_layout = create("createBindGroupLayout", "{\"entries\":[${layout_entry_json(0, k_depth_texture_json)},${layout_entry_json(1, k_depth_texture_json)},${layout_entry_json(2, k_comparison_sampler_json)},${layout_entry_json(3, k_depth_texture_json)},${layout_entry_json(4, k_color_texture_json)},${layout_entry_json(5, k_volume_texture_json)},${layout_entry_json(6, k_color_texture_json)},${layout_entry_json(7, k_color_texture_json)},${layout_entry_json(8, k_filtering_sampler_json)},${layout_entry_json(9, k_color_texture_json)}]}")
@@ -287,22 +317,13 @@ fn create_resources(mesh: Mesh, fine_mesh: Mesh, first_frame: [f32], mut tiles: 
     let shadow_sampler = create("createSampler", "{\"compare\":\"less\",\"magFilter\":\"linear\",\"minFilter\":\"linear\"}")
     let linear_sampler = create("createSampler", "{\"addressModeU\":\"repeat\",\"magFilter\":\"linear\",\"minFilter\":\"linear\"}")
 
-    begin_pass("bake", color_attachment_json(albedo_map_view), depth_attachment_json(height_map_view, 0))
-    Gpu.set_pipeline(create_pipeline(frame_only, "${vertex_stage_json(shader, "top_vs", city_vertex_layout)},${fragment_stage_json(shader, "top_fs", k_rgba8_target_json)},$k_reverse_depth_json"))
-    Gpu.set_bind_group(0, frame_group)
-    Gpu.set_vertex_buffer(0, city_vertices)
-    Gpu.draw(city_vertex_count, 1, 0, 0)
-    Gpu.end_pass()
-    let height_map_group = create("createBindGroup", "{\"layout\":{\"ref\":$height_map_layout},\"entries\":[${group_entry_json(3, height_map_view)}]}")
-    let openness_pipeline = create_pipeline(frame_and_height_map, "$fullscreen_stage,${fragment_stage_json(shader, "openness_fs", k_rgba8_target_json)}")
-    for layer in 0..k_openness_layer_count
-    {
-        draw_fullscreen_pass("bake", openness_pipeline, "{\"view\":{\"ref\":$openness_view},\"depthSlice\":$layer,\"loadOp\":\"clear\",\"storeOp\":\"store\"}", frame_group, height_map_group, layer)
-    }
     draw_fullscreen_pass("bake", create_pipeline(frame_only, "$fullscreen_stage,${fragment_stage_json(shader, "sky_fs", k_hdr_target_json)}"), color_attachment_json(sky_view), frame_group, 0, 0)
     draw_fullscreen_pass("bake", create_pipeline(frame_only, "$fullscreen_stage,${fragment_stage_json(shader, "ambient_fs", k_hdr_target_json)}"), color_attachment_json(ambient_view), frame_group, 0, 0)
     let sky_group = create("createBindGroup", "{\"layout\":{\"ref\":$post_layout},\"entries\":[${group_entry_json(0, sky_view)},${group_entry_json(1, sky_view)},${group_entry_json(2, linear_sampler)}]}")
     draw_fullscreen_pass("bake", create_pipeline(frame_and_post, "$fullscreen_stage,${fragment_stage_json(shader, "soft_sky_fs", k_hdr_target_json)}"), color_attachment_json(soft_sky_view), frame_group, sky_group, 0)
+
+    let height_map_group = create("createBindGroup", "{\"layout\":{\"ref\":$height_map_layout},\"entries\":[${group_entry_json(3, height_map_view)}]}")
+    let instance_floats = k_instance_float_count.to_u32()
 
     Resources {
         pipelines: Pipelines {
@@ -324,24 +345,30 @@ fn create_resources(mesh: Mesh, fine_mesh: Mesh, first_frame: [f32], mut tiles: 
             shrink: create_pipeline(frame_and_post, "$fullscreen_stage,${fragment_stage_json(shader, "shrink_fs", k_hdr_target_json)}")
             bloom: create_pipeline(frame_and_post, "$fullscreen_stage,${fragment_stage_json(shader, "bloom_fs", k_hdr_target_json)}")
             present: create_pipeline(frame_and_post, "$fullscreen_stage,${fragment_stage_json(shader, "present_fs", k_canvas_target_json)}")
+            top_map: create_pipeline(frame_only, "${vertex_stage_json(shader, "top_vs", city_vertex_layout)},${fragment_stage_json(shader, "top_fs", k_rgba8_target_json)},$k_reverse_depth_json")
+            openness: create_pipeline(frame_and_height_map, "$fullscreen_stage,${fragment_stage_json(shader, "openness_fs", k_rgba8_target_json)}")
         }
         targets: k_no_targets
-        city_vertices
-        tree_instances: create_buffer(trees, k_vertex_buffer_usage)
-        car_instances: create_buffer(cars, k_vertex_buffer_usage)
+        city_vertices: create_empty_buffer((capacity.vertex_count + k_plant_vertex_capacity + k_landmark_vertex_capacity) * k_vertex_float_count.to_u32())
+        tree_instances: create_empty_buffer(capacity.tree_count * instance_floats)
+        car_instances: create_empty_buffer(k_car_capacity * instance_floats)
         frame_uniforms
         frame_group
         far_shadow_view
         near_shadow_view
+        height_map_view
+        albedo_map_view
+        openness_view
+        height_map_group
         baked_group: create("createBindGroup", "{\"layout\":{\"ref\":$baked_layout},\"entries\":[${group_entry_json(0, far_shadow_view)},${group_entry_json(1, near_shadow_view)},${group_entry_json(2, shadow_sampler)},${group_entry_json(3, height_map_view)},${group_entry_json(4, albedo_map_view)},${group_entry_json(5, openness_view)},${group_entry_json(6, sky_view)},${group_entry_json(7, ambient_view)},${group_entry_json(8, linear_sampler)},${group_entry_json(9, soft_sky_view)}]}")
         post_layout
         linear_sampler
     }
 }
 
-const k_no_pipelines: Pipelines = Pipelines { far_shadow: 0, near_shadow: 0, tree_far_shadow: 0, tree_near_shadow: 0, city: [0; 4], far_walls: 0, blocks: 0, trees: 0, cars: 0, backdrop: 0, shrink: 0, bloom: 0, present: 0 }
+const k_no_pipelines: Pipelines = Pipelines { far_shadow: 0, near_shadow: 0, tree_far_shadow: 0, tree_near_shadow: 0, city: [0; 4], far_walls: 0, blocks: 0, trees: 0, cars: 0, backdrop: 0, shrink: 0, bloom: 0, present: 0, top_map: 0, openness: 0 }
 const k_no_targets: Targets = Targets { color: 0, color_view: 0, depth: 0, depth_view: 0, resolved: 0, resolved_view: 0, shrunk: 0, shrunk_view: 0, shrink_group: 0, bloom: 0, bloom_view: 0, bloom_group: 0, present_group: 0 }
-const k_no_resources: Resources = Resources { pipelines: k_no_pipelines, targets: k_no_targets, city_vertices: 0, tree_instances: 0, car_instances: 0, frame_uniforms: 0, frame_group: 0, far_shadow_view: 0, near_shadow_view: 0, baked_group: 0, post_layout: 0, linear_sampler: 0 }
+const k_no_resources: Resources = Resources { pipelines: k_no_pipelines, targets: k_no_targets, city_vertices: 0, tree_instances: 0, car_instances: 0, frame_uniforms: 0, frame_group: 0, far_shadow_view: 0, near_shadow_view: 0, height_map_view: 0, albedo_map_view: 0, openness_view: 0, height_map_group: 0, baked_group: 0, post_layout: 0, linear_sampler: 0 }
 
 fn create_post_group(resources: Resources, input_view: u32, bloom_view: u32) -> u32 needs { Gpu }
 {

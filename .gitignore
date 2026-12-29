@@ -2,5 +2,6 @@
 .DS_Store
 .playwright-mcp/
 world/city.bin
+world/skyline.bin
 world/data/.cache/
 world/data/__pycache__/

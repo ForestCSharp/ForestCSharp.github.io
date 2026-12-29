@@ -42,7 +42,7 @@ k_max_point_difference = 32768
 k_max_solid_rings = 64
 k_gzip_level = 9
 
-k_record_end, k_record_ground, k_record_solid, k_record_trees, k_record_ribbon = range(5)
+k_record_ground, k_record_solid, k_record_trees, k_record_ribbon = range(1, 5)
 k_ground_water, k_ground_street, k_ground_park, k_ground_paved, k_ground_sand, k_ground_rail, k_ground_far = range(7)
 k_ribbon_lane, k_ribbon_center, k_ribbon_crossing = 7, 8, 9
 k_style_masonry, k_style_glass, k_style_plain, k_style_sears, k_style_regis = 2, 3, 4, 5, 7
@@ -53,8 +53,18 @@ k_deck_base_meters = 1.6
 k_elevated_track_base_meters = 9.2
 k_elevated_track_top_meters = 10.4
 k_min_piece_area = 2
-k_ground_tile_meters = 700
-k_slab_tile_meters = 1400
+k_tile_size_meters = 500
+k_tile_columns = 15
+k_tile_rows = 19
+k_tile_grid_min_x_meters = -3600
+k_tile_grid_min_z_meters = -4600
+k_oversized_tile = k_tile_columns * k_tile_rows
+k_start_eye_x_meters = 2900
+k_start_eye_z_meters = 420
+k_skyline_min_top_meters = 25
+k_skyline_simplify_meters = 4
+k_skyline_min_park_area = 500
+k_skyline_trees_min_x_meters = -100
 k_far_ground_step_meters = 1.0
 k_far_ground_tile_meters = 14000
 k_far_ground_reach_meters = 28000
@@ -233,14 +243,47 @@ def triangle_indices(rings):
     return earcut.triangulate_float64(np.array(points_in(rings)), ring_ends).tolist()
 
 
-def cut_into_tiles(shape, tile_size):
+def cut_into_tiles(shape, tile_size, corner_x=0, corner_z=0):
     if shape.is_empty:
         return
     min_x, min_z, max_x, max_z = shape.bounds
-    for column in range(math.floor(min_x / tile_size), math.ceil(max_x / tile_size)):
-        for row in range(math.floor(min_z / tile_size), math.ceil(max_z / tile_size)):
-            piece = shapely.intersection(shape, box(column * tile_size, row * tile_size, (column + 1) * tile_size, (row + 1) * tile_size))
+    for column in range(math.floor((min_x - corner_x) / tile_size), math.ceil((max_x - corner_x) / tile_size)):
+        for row in range(math.floor((min_z - corner_z) / tile_size), math.ceil((max_z - corner_z) / tile_size)):
+            west_x, north_z = corner_x + column * tile_size, corner_z + row * tile_size
+            piece = shapely.intersection(shape, box(west_x, north_z, west_x + tile_size, north_z + tile_size))
             yield from (polygon for polygon in polygons_in(piece) if polygon.area >= k_min_piece_area)
+
+
+def cut_into_city_tiles(shape):
+    return cut_into_tiles(shape, k_tile_size_meters, k_tile_grid_min_x_meters, k_tile_grid_min_z_meters)
+
+
+def tile_index_at(x, z):
+    column = math.floor((x - k_tile_grid_min_x_meters) / k_tile_size_meters)
+    row = math.floor((z - k_tile_grid_min_z_meters) / k_tile_size_meters)
+    nearest_column = min(max(column, 0), k_tile_columns - 1)
+    nearest_row = min(max(row, 0), k_tile_rows - 1)
+    return nearest_row * k_tile_columns + nearest_column
+
+
+def distance_from_start(tile_index):
+    if tile_index == k_oversized_tile:
+        return 0
+    center_x = k_tile_grid_min_x_meters + (tile_index % k_tile_columns + 0.5) * k_tile_size_meters
+    center_z = k_tile_grid_min_z_meters + (tile_index // k_tile_columns + 0.5) * k_tile_size_meters
+    return math.hypot(center_x - k_start_eye_x_meters, center_z - k_start_eye_z_meters)
+
+
+def split_line_by_tile(points):
+    run_points, run_tile = [points[0]], None
+    for segment_start, segment_end in zip(points, points[1:]):
+        segment_tile = tile_index_at((segment_start[0] + segment_end[0]) / 2, (segment_start[1] + segment_end[1]) / 2)
+        if run_tile not in (None, segment_tile):
+            yield run_tile, run_points
+            run_points = [segment_start]
+        run_points.append(segment_end)
+        run_tile = segment_tile
+    yield run_tile, run_points
 
 
 def rgb555(color):
@@ -257,47 +300,65 @@ def to_decimeters(meters):
 
 
 class CityFile:
-    def __init__(self):
-        self.m_words = []
+    def __init__(self, skyline=None):
+        self.m_skyline = skyline
+        self.m_words_by_tile = collections.defaultdict(list)
         self.expanded_vertex_count = 0
+        self.tree_count = 0
 
-    def put(self, *values):
-        self.m_words.extend(int(value) & k_word_mask for value in values)
+    def put(self, tile_index, *values):
+        self.m_words_by_tile[tile_index].extend(int(value) & k_word_mask for value in values)
 
-    def put_points(self, points, step_meters, last_point=(0, 0)):
+    def put_points(self, tile_index, points, step_meters, last_point=(0, 0)):
         for x, z in points:
             grid_point = round(x / step_meters), round(z / step_meters)
             difference = grid_point[0] - last_point[0], grid_point[1] - last_point[1]
             assert max(map(abs, difference)) < k_max_point_difference, "too far apart for 16 bits"
-            self.put(*difference)
+            self.put(tile_index, *difference)
             last_point = grid_point
         return last_point
 
-    def put_ground(self, shape, ground_kind, step_meters=k_file_step_meters, tile_size=k_ground_tile_meters):
-        for polygon in cut_into_tiles(shape, tile_size):
-            rings = rings_of(polygon)
-            faces = triangle_indices(rings)
-            points = points_in(rings)
-            self.put(k_record_ground, ground_kind, to_decimeters(step_meters), len(points))
-            self.put_points(points, step_meters)
-            self.put(len(faces) // 3, *faces)
-            self.expanded_vertex_count += len(faces)
+    def put_ground_polygon(self, tile_index, polygon, ground_kind, step_meters):
+        rings = rings_of(polygon)
+        faces = triangle_indices(rings)
+        points = points_in(rings)
+        self.put(tile_index, k_record_ground, ground_kind, to_decimeters(step_meters), len(points))
+        self.put_points(tile_index, points, step_meters)
+        self.put(tile_index, len(faces) // 3, *faces)
+        self.expanded_vertex_count += len(faces)
+
+    def put_ground(self, shape, ground_kind):
+        for polygon in cut_into_city_tiles(shape):
+            middle = polygon.representative_point()
+            self.put_ground_polygon(tile_index_at(middle.x, middle.y), polygon, ground_kind, k_file_step_meters)
+
+    def put_far_ground(self, shape):
+        for polygon in cut_into_tiles(shape, k_far_ground_tile_meters):
+            self.put_ground_polygon(k_oversized_tile, polygon, k_ground_far, k_far_ground_step_meters)
+
+    def put_slab(self, shape, base, top, hex_color):
+        for polygon in cut_into_city_tiles(shape):
+            self.put_solid(polygon, base, top, k_style_plain, parse_hex_color(hex_color))
 
     def put_solid(self, shape, base, top, style, color, top_at=None, is_pointed=False):
         assert to_decimeters(top) != to_decimeters(k_street_level_meters), "level with the streets, so it would flicker through them"
+        if self.m_skyline and top >= k_skyline_min_top_meters:
+            self.m_skyline.put_solid(shape, base, top, style, color, top_at, is_pointed)
         for polygon in polygons_in(shape):
+            middle = polygon.representative_point()
+            tile_index = tile_index_at(middle.x, middle.y)
             rings = [ring for ring in rings_of(polygon.normalize()) if len(ring) >= 3]
             assert len(rings) <= k_max_solid_rings, "city.blood reads 64 rings"
             point_count = sum(map(len, rings))
             is_fan = len(rings) == 1 and polygon.area > polygon.convex_hull.area * k_fan_min_convexity
             flags = bool(top_at) | is_pointed << 1 | is_fan << 2
-            self.put(k_record_solid, style, rgb555(color), to_decimeters(base), to_decimeters(top), flags, len(rings))
+            self.put(tile_index, k_record_solid, style, rgb555(color), to_decimeters(base), to_decimeters(top), flags, len(rings))
             last_point = 0, 0
             for ring in rings:
-                self.put(len(ring))
-                last_point = self.put_points(ring, k_file_step_meters, last_point)
+                self.put(tile_index, len(ring))
+                last_point = self.put_points(tile_index, ring, k_file_step_meters, last_point)
             if top_at:
-                self.put(*(to_decimeters(max(top_at(x, z), base)) for x, z in points_in(rings)))
+                self.put(tile_index, *(to_decimeters(max(top_at(x, z), base)) for x, z in points_in(rings)))
             if is_pointed:
                 self.expanded_vertex_count += point_count * 3
                 continue
@@ -306,26 +367,38 @@ class CityFile:
                 self.expanded_vertex_count += (point_count - 2) * 3
             else:
                 faces = triangle_indices(rings)
-                self.put(len(faces) // 3, *faces)
+                self.put(tile_index, len(faces) // 3, *faces)
                 self.expanded_vertex_count += len(faces)
 
     def put_ribbon(self, ribbon_kind, line, width, half_road_width, is_one_way):
         for part in getattr(line, "geoms", [line]):
             if part.geom_type != "LineString" or part.length < 1:
                 continue
-            points = list(part.coords)
-            self.put(k_record_ribbon, ribbon_kind, to_decimeters(width), to_decimeters(half_road_width), is_one_way, len(points))
-            self.put_points(points, k_file_step_meters)
-            self.expanded_vertex_count += (len(points) - 1) * 6
+            for tile_index, points in split_line_by_tile(list(part.coords)):
+                self.put(tile_index, k_record_ribbon, ribbon_kind, to_decimeters(width), to_decimeters(half_road_width), is_one_way, len(points))
+                self.put_points(tile_index, points, k_file_step_meters)
+                self.expanded_vertex_count += (len(points) - 1) * 6
 
     def put_trees(self, positions):
-        self.put(k_record_trees, len(positions))
-        self.put_points(positions, k_file_step_meters)
+        positions_by_tile = collections.defaultdict(list)
+        for x, z in positions:
+            positions_by_tile[tile_index_at(x, z)].append((x, z))
+        for tile_index, tile_positions in positions_by_tile.items():
+            self.put(tile_index, k_record_trees, len(tile_positions))
+            self.put_points(tile_index, tile_positions, k_file_step_meters)
+        self.tree_count += len(positions)
 
-    def save(self, path):
-        self.put(k_record_end)
-        header = [self.expanded_vertex_count & k_word_mask, self.expanded_vertex_count >> 16]
-        path.write_bytes(gzip.compress(np.array([*header, *self.m_words], dtype="<u2").tobytes(), k_gzip_level, mtime=0))
+    def save(self, path, header):
+        words = list(header)
+        for tile_index in sorted(self.m_words_by_tile, key=distance_from_start):
+            tile_words = self.m_words_by_tile[tile_index]
+            words += [tile_index, *split_u32(len(tile_words)), *tile_words]
+        path.write_bytes(gzip.compress(np.array(words, dtype="<u2").tobytes(), k_gzip_level, mtime=0))
+        print(path.name, "vertices", self.expanded_vertex_count, "tiles", len(self.m_words_by_tile), "bytes", path.stat().st_size)
+
+
+def split_u32(value):
+    return [value & k_word_mask, value >> 16]
 
 
 def style_and_color(tags, height, seed, area):
@@ -467,7 +540,20 @@ def sort_ways(way_elements):
     return unary_union(street_areas), unary_union(track_areas), unary_union(elevated_areas), roads
 
 
-def put_ground_and_roads(city_file, inner):
+def put_skyline_ground(skyline, dry_land, sand, green):
+    coarse_land = dry_land.simplify(k_skyline_simplify_meters)
+    coarse_sand = sand.simplify(k_skyline_simplify_meters).intersection(coarse_land)
+    large_parks = unary_union([polygon for polygon in polygons_in(green) if polygon.area > k_skyline_min_park_area])
+    coarse_parks = large_parks.simplify(k_skyline_simplify_meters).intersection(coarse_land).difference(coarse_sand)
+    skyline.put_ground(coarse_sand, k_ground_sand)
+    skyline.put_ground(coarse_parks, k_ground_park)
+    skyline.put_ground(coarse_land.difference(unary_union([coarse_sand, coarse_parks])), k_ground_paved)
+    skyline.put_slab(coarse_land, 0, k_deck_top_meters, k_concrete_color)
+    far_ground, _ = ground_and_parks_beyond_city()
+    skyline.put_far_ground(far_ground)
+
+
+def put_ground_and_roads(city_file, skyline, inner):
     land_elements = overpass("land", 'way[natural=water];relation[natural=water];way[waterway=riverbank];way[natural=coastline];way[leisure~"^(park|garden|pitch|marina|stadium)$"];relation[leisure=park];way[natural=beach];relation[natural=beach];way[man_made~"^(pier|breakwater|groyne)$"];relation[man_made=pier];')
     way_elements = overpass("roads", 'way[highway~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|motorway_link|trunk_link|primary_link|secondary_link)$"];way[railway~"^(rail|subway|light_rail)$"];')
     lawn_elements = overpass("green", 'way[landuse~"^(grass|recreation_ground|cemetery|village_green|flowerbed)$"];relation[landuse~"^(grass|recreation_ground)$"];way[natural~"^(wood|scrub|grassland)$"];way[leisure=golf_course];')
@@ -493,14 +579,10 @@ def put_ground_and_roads(city_file, inner):
 
     for shape, ground_kind in (streets, k_ground_street), (dry_tracks, k_ground_rail), (sand, k_ground_sand), (green, k_ground_park), (paved, k_ground_paved), (bridge_tracks, k_ground_rail):
         city_file.put_ground(shape, ground_kind)
-    far_ground, _ = ground_and_parks_beyond_city()
-    city_file.put_ground(far_ground, k_ground_far, k_far_ground_step_meters, k_far_ground_tile_meters)
-    for polygon in cut_into_tiles(dry_land.simplify(0.4), k_slab_tile_meters):
-        city_file.put_solid(polygon, 0, k_deck_top_meters, k_style_plain, parse_hex_color(k_concrete_color))
-    for polygon in cut_into_tiles(decks, k_slab_tile_meters):
-        city_file.put_solid(polygon, k_deck_base_meters, k_deck_top_meters, k_style_plain, parse_hex_color(k_bridge_color))
-    for polygon in cut_into_tiles(elevated_tracks.intersection(inner).simplify(0.3), k_slab_tile_meters):
-        city_file.put_solid(polygon, k_elevated_track_base_meters, k_elevated_track_top_meters, k_style_plain, parse_hex_color(k_elevated_track_color))
+    city_file.put_slab(dry_land.simplify(0.4), 0, k_deck_top_meters, k_concrete_color)
+    city_file.put_slab(decks, k_deck_base_meters, k_deck_top_meters, k_bridge_color)
+    city_file.put_slab(elevated_tracks.intersection(inner).simplify(0.3), k_elevated_track_base_meters, k_elevated_track_top_meters, k_elevated_track_color)
+    put_skyline_ground(skyline, dry_land, sand, green)
     paint_roads(city_file, roads, inner)
 
 
@@ -629,22 +711,26 @@ def serpentine_order(position):
 
 def main():
     inner = bounds_rectangle(k_city_bounds)
-    city_file = CityFile()
-    put_ground_and_roads(city_file, inner)
+    skyline = CityFile()
+    city_file = CityFile(skyline)
+    put_ground_and_roads(city_file, skyline, inner)
 
     parts, outlines = sort_buildings(overpass("buildings", 'way[building];relation[building];way["building:part"];relation["building:part"];'))
     height_finder = HeightFinder()
     source_counts = collections.Counter()
     put_outlines(city_file, outlines, parts, height_finder, source_counts)
     put_parts(city_file, parts, height_finder, source_counts)
+    print("height sources", dict(source_counts))
 
     trees = overpass("trees", "node[natural=tree];", "skel")
     tree_positions = [position for position in to_meters(trees) if inner.contains(Point(position))]
-    city_file.put_trees(sorted(tree_positions, key=serpentine_order))
-    output_path = pathlib.Path(__file__).parent.parent / "city.bin.gz"
-    city_file.save(output_path)
-    print("height sources", dict(source_counts))
-    print("vertices", city_file.expanded_vertex_count, "bytes", output_path.stat().st_size)
+    ordered_trees = sorted(tree_positions, key=serpentine_order)
+    city_file.put_trees(ordered_trees)
+    skyline.put_trees([(x, z) for x, z in ordered_trees if x > k_skyline_trees_min_x_meters])
+    world_folder = pathlib.Path(__file__).parent.parent
+    total_vertex_count = skyline.expanded_vertex_count + city_file.expanded_vertex_count
+    skyline.save(world_folder / "skyline.bin.gz", [*split_u32(total_vertex_count), *split_u32(skyline.tree_count + city_file.tree_count)])
+    city_file.save(world_folder / "city.bin.gz", [])
 
 
 if __name__ == "__main__":

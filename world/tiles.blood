@@ -1,11 +1,9 @@
 namespace world
 
-const k_tile_size_meters: f32 = 500.0
-const k_tile_columns: u64 = 15
-const k_tile_rows: u64 = 19
-const k_tile_count: u64 = 286
 const k_oversized_tile: u64 = 285
-const k_oversized_triangle_meters: f32 = 1500.0
+const k_first_landmark_tile: u64 = 286
+const k_landmark_tile_count: u64 = 3
+const k_tile_count: u64 = 289
 
 const k_fine_detail_distance_meters: f32 = 2600.0
 const k_middle_tree_distance_meters: f32 = 650.0
@@ -45,17 +43,6 @@ pub struct Tile
 
 const k_empty_tile: Tile = Tile { low_corner: math.Vec3 { x: 1.0e9, y: 1.0e9, z: 1.0e9 }, high_corner: math.Vec3 { x: -1.0e9, y: -1.0e9, z: -1.0e9 }, ranges: [k_empty_draw_range; 4], first_tree: 0, tree_count: 0, first_car: 0, car_count: 0 }
 
-fn tile_at(x: f32, z: f32) -> u64
-{
-    let column = (x - k_grid_min_x_meters) / k_tile_size_meters
-    let row = (z - k_grid_min_z_meters) / k_tile_size_meters
-    if !(column >= 0.0) || !(row >= 0.0) || column >= k_tile_columns.to_f32() || row >= k_tile_rows.to_f32()
-    {
-        return k_oversized_tile
-    }
-    row.to_u64() * k_tile_columns + column.to_u64()
-}
-
 fn min_of_three(first: f32, second: f32, third: f32) -> f32
 {
     std.f32.min(first, std.f32.min(second, third))
@@ -66,82 +53,22 @@ fn max_of_three(first: f32, second: f32, third: f32) -> f32
     std.f32.max(first, std.f32.max(second, third))
 }
 
-fn triangle_tile(vertex_data: [f32], first_float: u64) -> u64
-{
-    let vertex_0 = vertex_position(vertex_data, first_float)
-    let vertex_1 = vertex_position(vertex_data, first_float + k_vertex_float_count)
-    let vertex_2 = vertex_position(vertex_data, first_float + 2 * k_vertex_float_count)
-    let extent_x = max_of_three(vertex_0.x, vertex_1.x, vertex_2.x) - min_of_three(vertex_0.x, vertex_1.x, vertex_2.x)
-    let extent_z = max_of_three(vertex_0.z, vertex_1.z, vertex_2.z) - min_of_three(vertex_0.z, vertex_1.z, vertex_2.z)
-    if extent_x > k_oversized_triangle_meters || extent_z > k_oversized_triangle_meters
-    {
-        return k_oversized_tile
-    }
-    tile_at((vertex_0.x + vertex_1.x + vertex_2.x) / 3.0, (vertex_0.z + vertex_1.z + vertex_2.z) / 3.0)
-}
-
 fn Tile.include(mut tile: Tile, position: math.Vec3, radius: f32)
 {
     tile.low_corner = vec3(std.f32.min(tile.low_corner.x, position.x - radius), std.f32.min(tile.low_corner.y, position.y), std.f32.min(tile.low_corner.z, position.z - radius))
     tile.high_corner = vec3(std.f32.max(tile.high_corner.x, position.x + radius), std.f32.max(tile.high_corner.y, position.y), std.f32.max(tile.high_corner.z, position.z + radius))
 }
 
-fn triangle_range(vertex_data: [f32], first_float: u64) -> u64
+fn append_triangles_of_kind(vertex_data: [f32], kind: u64, mut sorted_data: Vec<f32>, mut tile: Tile) -> u32
 {
-    triangle_tile(vertex_data, first_float) * k_kind_count + triangle_kind(vertex_data, first_float)
-}
-
-fn sort_triangles_by_range(vertex_data: [f32]) -> (Vec<u32>, Vec<u32>)
-{
-    let triangle_count = vertex_data.len() / k_triangle_float_count
-    let range_counts: Vec<u32> = Vec.filled(k_tile_count * k_kind_count, 0u32)
-    for triangle_index in 0..triangle_count
-    {
-        range_counts[triangle_range(vertex_data, triangle_index * k_triangle_float_count)] += 1
-    }
-    let next_slots: Vec<u32> = Vec.with_capacity(k_tile_count * k_kind_count)
-    let counted: u32 = 0
-    for range_count in range_counts
-    {
-        next_slots.push(counted)
-        counted += range_count
-    }
-    let triangle_order: Vec<u32> = Vec.filled(triangle_count, 0u32)
-    for triangle_index in 0..triangle_count
+    let vertex_count: u32 = 0
+    for triangle_index in 0..vertex_data.len() / k_triangle_float_count
     {
         let first_float = triangle_index * k_triangle_float_count
-        let range_index = triangle_range(vertex_data, first_float)
-        triangle_order[next_slots[range_index].to_u64()] = first_float.to_u32()
-        next_slots[range_index] += 1
-    }
-    (triangle_order, range_counts)
-}
-
-fn sort_instances_by_tile(instance_data: [f32]) -> Vec<f32>
-{
-    let sorted_data: Vec<f32> = Vec.with_capacity(instance_data.len())
-    for tile_index in 0..k_tile_count
-    {
-        for instance_index in 0..instance_data.len() / k_instance_float_count
+        if triangle_kind(vertex_data, first_float) != kind
         {
-            let first_float = instance_index * k_instance_float_count
-            if tile_at(instance_data[first_float], instance_data[first_float + 1]) == tile_index
-            {
-                for float_index in 0..k_instance_float_count
-                {
-                    sorted_data.push(instance_data[first_float + float_index])
-                }
-            }
+            continue
         }
-    }
-    sorted_data
-}
-
-fn append_triangles(vertex_data: [f32], triangle_order: [u32], first_triangle: u64, triangle_count: u64, mut sorted_data: Vec<f32>, mut tile: Tile)
-{
-    for order_index in first_triangle..first_triangle + triangle_count
-    {
-        let first_float = triangle_order[order_index].to_u64()
         for float_index in 0..k_triangle_float_count
         {
             sorted_data.push(vertex_data[first_float + float_index])
@@ -150,7 +77,51 @@ fn append_triangles(vertex_data: [f32], triangle_order: [u32], first_triangle: u
         {
             tile.include(vertex_position(vertex_data, first_float + vertex_index * k_vertex_float_count), 0.0)
         }
+        vertex_count += 3
     }
+    vertex_count
+}
+
+@repr(C)
+@derive(Copy)
+pub struct CityFill
+{
+    vertex_count: u32
+    tree_count: u32
+    car_count: u32
+}
+
+const k_empty_fill: CityFill = CityFill { vertex_count: 0, tree_count: 0, car_count: 0 }
+
+fn arrange_tile(mesh: Mesh, fill: CityFill) -> (Tile, Vec<f32>)
+{
+    let tile = k_empty_tile
+    let sorted_data: Vec<f32> = Vec.with_capacity(mesh.vertex_data.len() + mesh.fine_vertex_data.len())
+    let first_vertex = fill.vertex_count
+    for kind in 0..k_kind_count
+    {
+        let vertex_count = append_triangles_of_kind(mesh.vertex_data, kind, mut sorted_data, mut tile)
+        let fine_vertex_count = append_triangles_of_kind(mesh.fine_vertex_data, kind, mut sorted_data, mut tile)
+        tile.ranges[kind] = DrawRange { first_vertex, vertex_count, fine_vertex_count }
+        first_vertex += vertex_count + fine_vertex_count
+    }
+    tile.first_tree = fill.tree_count
+    tile.tree_count = (mesh.trees.len() / k_instance_float_count).to_u32()
+    for tree_index in 0..tile.tree_count.to_u64()
+    {
+        let first_float = tree_index * k_instance_float_count
+        let (x, z, size) = (mesh.trees[first_float], mesh.trees[first_float + 1], mesh.trees[first_float + 2])
+        tile.include(vec3(x, k_street_level_meters, z), k_tree_bounds_radius_meters)
+        tile.include(vec3(x, k_street_level_meters + size * k_tree_bounds_height_meters, z), k_tree_bounds_radius_meters)
+    }
+    tile.first_car = fill.car_count
+    tile.car_count = (mesh.cars.len() / k_instance_float_count).to_u32()
+    for car_index in 0..tile.car_count.to_u64()
+    {
+        let first_float = car_index * k_instance_float_count
+        tile.include(vec3(mesh.cars[first_float], k_street_level_meters + k_car_bounds_height_meters, mesh.cars[first_float + 1]), k_car_bounds_radius_meters)
+    }
+    (tile, sorted_data)
 }
 
 fn view_planes(view_projection: math.Mat4) -> [math.Vec4; 5]
@@ -232,33 +203,4 @@ fn visible_tiles_nearest_first(tiles: [Tile], planes: [math.Vec4; 5], eye: math.
         }
     }
     visible_tiles
-}
-
-fn assign_instances(trees: [f32], cars: [f32], mut tiles: [Tile])
-{
-    for tree_index in 0..trees.len() / k_instance_float_count
-    {
-        let first_float = tree_index * k_instance_float_count
-        let (x, z, size) = (trees[first_float], trees[first_float + 1], trees[first_float + 2])
-        let tile_index = tile_at(x, z)
-        if tiles[tile_index].tree_count == 0
-        {
-            tiles[tile_index].first_tree = tree_index.to_u32()
-        }
-        tiles[tile_index].tree_count += 1
-        tiles[tile_index].include(vec3(x, k_street_level_meters, z), k_tree_bounds_radius_meters)
-        tiles[tile_index].include(vec3(x, k_street_level_meters + size * k_tree_bounds_height_meters, z), k_tree_bounds_radius_meters)
-    }
-    for car_index in 0..cars.len() / k_instance_float_count
-    {
-        let first_float = car_index * k_instance_float_count
-        let (x, z) = (cars[first_float], cars[first_float + 1])
-        let tile_index = tile_at(x, z)
-        if tiles[tile_index].car_count == 0
-        {
-            tiles[tile_index].first_car = car_index.to_u32()
-        }
-        tiles[tile_index].car_count += 1
-        tiles[tile_index].include(vec3(x, k_street_level_meters + k_car_bounds_height_meters, z), k_car_bounds_radius_meters)
-    }
 }

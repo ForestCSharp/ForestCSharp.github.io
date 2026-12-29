@@ -27,9 +27,12 @@ const k_beam_vertical_threshold: f32 = 0.9
 struct Mesh
 {
     vertex_data: Vec<f32>
+    fine_vertex_data: Vec<f32>
     trees: Vec<f32>
     cars: Vec<f32>
 }
+
+const k_empty_mesh: Mesh = Mesh { vertex_data: [], fine_vertex_data: [], trees: [], cars: [] }
 
 fn pack_paint(style: u32, color: u32, seed: u32) -> f32
 {
@@ -76,11 +79,6 @@ fn rgb555(hex_color: u32) -> u32
 fn vec3(x: f32, y: f32, z: f32) -> math.Vec3
 {
     math.Vec3.new(x, y, z)
-}
-
-fn Mesh.vertex_count(mesh: Mesh) -> u32
-{
-    (mesh.vertex_data.len() / k_vertex_float_count).to_u32()
 }
 
 fn Mesh.vertex(mut mesh: Mesh, position: math.Vec3, paint: f32, wall_distance: f32, wall_top: f32)

@@ -23,7 +23,8 @@ const k_solid_sloped_flag: u64 = 1
 const k_solid_pointed_flag: u64 = 2
 const k_solid_fan_flag: u64 = 4
 const k_max_solid_rings: u64 = 64
-const k_solid_seed_step: u32 = 37
+const k_seed_axis_offset: f32 = 32768.0
+const k_seed_axis_range: u64 = 65536
 
 const k_ground_layer_spacing_meters: f32 = 0.01
 const k_wall_bay_meters: f32 = 3.0
@@ -76,6 +77,13 @@ fn Reader.read_points(mut reader: Reader, words: [u16], point_count: u64, step_m
 fn random_fraction(seed: u64, index: u64, step_count: u64) -> f32
 {
     (std.rand.splitmix_word(seed, index) % step_count).to_f32() / step_count.to_f32()
+}
+
+fn seed_at(point: math.Vec2) -> u64
+{
+    let column = (point.x / k_file_step_meters + k_seed_axis_offset).to_u64()
+    let row = (point.y / k_file_step_meters + k_seed_axis_offset).to_u64()
+    row * k_seed_axis_range + column
 }
 
 fn grid_cell_at(x: f32, z: f32) -> Option<u64>
@@ -164,10 +172,10 @@ fn read_ground(mut reader: Reader, words: [u16], mut mesh: Mesh, mut points: Vec
 
 const k_plant_min_roof_height_meters: f32 = 5.0
 
-fn read_solid(mut reader: Reader, words: [u16], mut mesh: Mesh, mut fine_mesh: Mesh, mut height_grid: [f32], mut points: Vec<math.Vec2>, seed: u32)
+fn read_solid(mut reader: Reader, words: [u16], mut mesh: Mesh, mut fine_mesh: Mesh, mut height_grid: [f32], mut points: Vec<math.Vec2>)
 {
     let style = reader.next(words).to_u32()
-    let paint = pack_paint(style, reader.next(words).to_u32(), seed)
+    let color = reader.next(words).to_u32()
     let base = reader.next_decimeters(words)
     let top = reader.next_decimeters(words)
     let flags = reader.next(words)
@@ -189,6 +197,8 @@ fn read_solid(mut reader: Reader, words: [u16], mut mesh: Mesh, mut fine_mesh: M
             ring_ends[ring_index] = points.len()
         }
     }
+    let seed = seed_at(points[0])
+    let paint = pack_paint(style, color, (std.rand.splitmix_word(seed, 0) & k_seed_mask.to_u64()).to_u32())
     let point_tops: Vec<f32> = Vec.filled(points.len(), top)
     if is_sloped
     {
@@ -281,7 +291,7 @@ fn read_solid(mut reader: Reader, words: [u16], mut mesh: Mesh, mut fine_mesh: M
         }
         if has_roof_plant
         {
-            add_roof_plant(mut fine_mesh, vertex_0, vertex_1, vertex_2, top, reader.position + face_index)
+            add_roof_plant(mut fine_mesh, vertex_0, vertex_1, vertex_2, top, seed + face_index)
         }
     }
 }
@@ -324,6 +334,7 @@ fn read_ribbon(mut reader: Reader, words: [u16], mut mesh: Mesh, mut points: Vec
     reader.read_points(words, point_count, k_file_step_meters, mut last_point, mut points)
     let paint = pack_paint(k_style_ground, ground_kind, 0)
     let y = k_street_level_meters + k_ribbon_height_meters
+    let first_random_index = seed_at(points[0])
     let distance: f32 = 0.0
     let next_car_distance = k_first_car_distance_meters
     for point_index in 0..points.len() - 1
@@ -337,7 +348,7 @@ fn read_ribbon(mut reader: Reader, words: [u16], mut mesh: Mesh, mut points: Vec
         mesh.wall(vec3(segment_start.x - side_offset.x, y, segment_start.y - side_offset.y), vec3(segment_end.x - side_offset.x, y, segment_end.y - side_offset.y), vec3(segment_end.x + side_offset.x, y, segment_end.y + side_offset.y), vec3(segment_start.x + side_offset.x, y, segment_start.y + side_offset.y), paint, distance, distance + segment_length)
         while half_road_width > 0.0 && next_car_distance < distance + segment_length
         {
-            let random_index = mesh.cars.len()
+            let random_index = first_random_index + mesh.cars.len()
             let car_id = random_fraction(k_car_id_seed, random_index, k_random_steps)
             let is_on_right = std.rand.splitmix_word(k_car_side_seed, random_index) % 2 == 0
             let lane_offset = car_lane_offset(half_road_width, car_id)
@@ -438,8 +449,9 @@ fn read_trees(mut reader: Reader, words: [u16], mut mesh: Mesh, mut height_grid:
     for tree_index in 0..points.len()
     {
         let point = points[tree_index]
-        let size = k_tree_min_size + (std.rand.splitmix_word(k_tree_size_seed, tree_index) % k_tree_size_step_count).to_f32() / k_tree_size_steps_per_unit
-        for value in [point.x, point.y, size, random_fraction(k_tree_id_seed, tree_index, k_random_steps)]
+        let random_index = seed_at(point)
+        let size = k_tree_min_size + (std.rand.splitmix_word(k_tree_size_seed, random_index) % k_tree_size_step_count).to_f32() / k_tree_size_steps_per_unit
+        for value in [point.x, point.y, size, random_fraction(k_tree_id_seed, random_index, k_random_steps)]
         {
             mesh.trees.push(value)
         }
@@ -447,26 +459,22 @@ fn read_trees(mut reader: Reader, words: [u16], mut mesh: Mesh, mut height_grid:
     }
 }
 
-const k_added_vertex_capacity: u64 = 700000
-const k_landmark_vertex_capacity: u64 = 55000
 const k_lake_reach_meters: f32 = 60000.0
 
-fn build_city(words: [u16], mut height_grid: [f32]) -> (Mesh, Mesh)
+fn read_city_tile(mut reader: Reader, words: [u16], mut height_grid: [f32]) -> (u64, Mesh)
 {
-    for height in mut height_grid
+    let tile_index = reader.next(words)
+    let word_count = reader.next_u32(words).to_u64()
+    let end_position = reader.position + word_count
+    let mesh = k_empty_mesh
+    let fine_mesh = k_empty_mesh
+    if tile_index == k_oversized_tile
     {
-        height = 0.0
+        let reach = k_lake_reach_meters
+        mesh.quad(vec3(-reach, 0.0, -reach), vec3(reach, 0.0, -reach), vec3(reach, 0.0, reach), vec3(-reach, 0.0, reach), pack_paint(k_style_water, 0, 0))
     }
-    let reader = Reader { position: 0 }
-    let file_vertex_count = reader.next_u32(words).to_u64()
-    let mesh = Mesh { vertex_data: Vec.with_capacity((file_vertex_count + k_landmark_vertex_capacity) * k_vertex_float_count), trees: [], cars: [] }
-    let fine_mesh = Mesh { vertex_data: Vec.with_capacity(k_added_vertex_capacity * k_vertex_float_count), trees: [], cars: [] }
-    let reach = k_lake_reach_meters
-    mesh.quad(vec3(-reach, 0.0, -reach), vec3(reach, 0.0, -reach), vec3(reach, 0.0, reach), vec3(-reach, 0.0, reach), pack_paint(k_style_water, 0, 0))
-
     let points: Vec<math.Vec2> = []
-    let solid_count: u32 = 0
-    while reader.position < words.len()
+    while reader.position < end_position
     {
         let record_kind = reader.next(words)
         if record_kind == k_record_ground
@@ -475,8 +483,7 @@ fn build_city(words: [u16], mut height_grid: [f32]) -> (Mesh, Mesh)
         }
         else if record_kind == k_record_solid
         {
-            solid_count += 1
-            read_solid(mut reader, words, mut mesh, mut fine_mesh, mut height_grid, mut points, solid_count * k_solid_seed_step)
+            read_solid(mut reader, words, mut mesh, mut fine_mesh, mut height_grid, mut points)
         }
         else if record_kind == k_record_ribbon
         {
@@ -488,13 +495,30 @@ fn build_city(words: [u16], mut height_grid: [f32]) -> (Mesh, Mesh)
         }
         else
         {
-            break
+            assert record_kind == k_record_ground
         }
     }
-    add_hancock(mut mesh, mut height_grid)
-    add_centennial_wheel(mut mesh, mut height_grid)
-    add_bean(mut mesh, mut height_grid)
-    (mesh, fine_mesh)
+    mesh.fine_vertex_data = fine_mesh.vertex_data
+    mesh.cars = fine_mesh.cars
+    (tile_index, mesh)
+}
+
+fn build_landmark(landmark_index: u64, mut height_grid: [f32]) -> Mesh
+{
+    let mesh = k_empty_mesh
+    if landmark_index == 0
+    {
+        add_hancock(mut mesh, mut height_grid)
+    }
+    else if landmark_index == 1
+    {
+        add_centennial_wheel(mut mesh, mut height_grid)
+    }
+    else
+    {
+        add_bean(mut mesh, mut height_grid)
+    }
+    mesh
 }
 
 fn height_at(height_grid: [f32], x: f32, z: f32) -> f32

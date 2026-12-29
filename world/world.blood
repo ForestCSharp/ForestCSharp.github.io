@@ -30,7 +30,10 @@ pub struct World
     near_shadow_center: math.Vec2
     flight: Flight
     pace: Pace
-    tiles: [Tile; 286]
+    city_fill: CityFill
+    tiles_since_shadows: u32
+    next_openness_layer: u32
+    tiles: [Tile; 289]
     block_tiles: [BlockTile; 200]
     gpu: Resources
 }
@@ -375,7 +378,10 @@ fn new_world(gpu: Resources) -> World
         near_shadow_center: math.Vec2.ZERO
         flight: k_no_flight
         pace: k_new_pace
-        tiles: [k_empty_tile; 286]
+        city_fill: k_empty_fill
+        tiles_since_shadows: 0
+        next_openness_layer: k_openness_layer_count
+        tiles: [k_empty_tile; 289]
         block_tiles: [k_empty_block_tile; 200]
         gpu
     }
@@ -394,11 +400,75 @@ pub fn world_grid_len() -> u32
 }
 
 @export("world_init")
-pub fn init(mut world: World, mut height_grid: [f32], city_words: [u16]) needs { Gpu }
+pub fn init(mut world: World, mut height_grid: [f32], skyline_words: [u16]) needs { Gpu }
 {
-    let (mesh, fine_mesh) = build_city(city_words, mut height_grid)
+    for height in mut height_grid
+    {
+        height = 0.0
+    }
+    let reader = Reader { position: 0 }
+    let capacity = CityCapacity { vertex_count: reader.next_u32(skyline_words), tree_count: reader.next_u32(skyline_words) }
     world = new_world(k_no_resources)
-    world.gpu = create_resources(mesh, fine_mesh, world.frame_data(world.views()), mut world.tiles)
+    world.gpu = create_resources(capacity, world.frame_data(world.views()))
+    while reader.position < skyline_words.len()
+    {
+        let (tile_index, mesh) = read_city_tile(mut reader, skyline_words, mut height_grid)
+        mesh.fine_vertex_data.clear()
+        world.tiles[tile_index] = upload_tile(world.gpu, mut world.city_fill, mesh)
+    }
+    for landmark_index in 0..k_landmark_tile_count
+    {
+        let mesh = build_landmark(landmark_index, mut height_grid)
+        world.tiles[k_first_landmark_tile + landmark_index] = upload_tile(world.gpu, mut world.city_fill, mesh)
+    }
+    bake_top_map(world.gpu, world.tiles)
+    for layer in 0..k_openness_layer_count
+    {
+        bake_openness_layer(world.gpu, layer)
+    }
+}
+
+const k_tiles_per_shadow_refresh: u32 = 60
+const k_rescue_height_meters: f32 = 1.0
+
+fn World.lift_out_of_buildings(mut world: World, height_grid: [f32])
+{
+    let lowest_clear_height = tallest_nearby(height_grid, world.eye.x, world.eye.z) + k_roof_clearance_meters
+    if world.eye.y <= lowest_clear_height
+    {
+        world.eye.y = lowest_clear_height + k_rescue_height_meters
+    }
+}
+
+@export("world_add_city_tile")
+pub fn add_city_tile(mut world: World, mut height_grid: [f32], words: [u16]) needs { Gpu }
+{
+    let reader = Reader { position: 0 }
+    let (tile_index, mesh) = read_city_tile(mut reader, words, mut height_grid)
+    world.tiles[tile_index] = upload_tile(world.gpu, mut world.city_fill, mesh)
+    if !world.is_in_flight()
+    {
+        world.lift_out_of_buildings(height_grid)
+    }
+    world.tiles_since_shadows += 1
+    if world.tiles_since_shadows == k_tiles_per_shadow_refresh
+    {
+        world.redraw_shadows()
+    }
+}
+
+fn World.redraw_shadows(mut world: World)
+{
+    world.has_shadows = 0
+    world.tiles_since_shadows = 0
+}
+
+@export("world_finish_city")
+pub fn finish_city(mut world: World) needs { Gpu }
+{
+    bake_top_map(world.gpu, world.tiles)
+    world.next_openness_layer = 0
+    world.redraw_shadows()
 }
 
 @export("world_resize")
@@ -588,6 +658,11 @@ pub fn frame(mut world: World, height_grid: [f32], delta_time: f32, motion: f32,
         world.fly_freely(height_grid, clamped_delta_time, ahead, aside, rise, boost)
     }
     world.ease_landmark_glow(clamped_delta_time)
+    if world.next_openness_layer < k_openness_layer_count
+    {
+        bake_openness_layer(world.gpu, world.next_openness_layer)
+        world.next_openness_layer += 1
+    }
     let stale_shadows = world.move_near_shadow()
     let views = world.views()
     render(world.gpu, world.frame_data(views), world.tiles, world.block_tiles, views, stale_shadows)

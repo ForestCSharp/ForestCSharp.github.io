@@ -7,13 +7,15 @@ const k_milliseconds_per_second = 1000;
 const k_vertices_per_triangle = 3;
 const k_million = 1e6;
 const k_label_margin_pixels = 8;
+const k_tile_budget_milliseconds = 5;
 const k_allocation_alignment = 16;
 const k_max_pixel_ratio = 2;
 const k_min_pixel_ratio = 0.7;
-const k_wasm_url = "/world/world.wasm";
-const k_city_url = "/world/city.bin.gz";
-const k_ring_url = "/world/ring.bin.gz";
-const k_page_style_url = "/world/page.css";
+const k_wasm_url = "/world/world.wasm?v=20261229b";
+const k_skyline_url = "/world/skyline.bin.gz?v=20261229b";
+const k_city_url = "/world/city.bin.gz?v=20261229b";
+const k_ring_url = "/world/ring.bin.gz?v=20261229b";
+const k_page_style_url = "/world/page.css?v=20261229b";
 
 const canvas = document.querySelector("#world");
 const labels = k_places.map((name) => document.querySelector(`[data-place="${name}"]`));
@@ -22,14 +24,65 @@ const stats_panel = document.querySelector("#stats");
 const reduced_motion = matchMedia("(prefers-reduced-motion: reduce)");
 const page_parameters = new URLSearchParams(location.search);
 
-async function fetch_unzipped(url)
+async function open_unzipped_stream(url)
 {
 	const response = await fetch(url);
 	if (!response.ok)
 	{
 		throw new Error(`The request for ${url} failed with ${response.status}.`);
 	}
-	return new Uint8Array(await new Response(response.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+	return response.body.pipeThrough(new DecompressionStream("gzip"));
+}
+
+async function fetch_unzipped(url)
+{
+	return new Uint8Array(await new Response(await open_unzipped_stream(url)).arrayBuffer());
+}
+
+const k_tile_header_bytes = 6;
+const k_tile_length_offset_bytes = 2;
+
+function tile_byte_length(bytes)
+{
+	if (bytes.length < k_tile_header_bytes)
+	{
+		return Infinity;
+	}
+	const word_count = new DataView(bytes.buffer, bytes.byteOffset).getUint32(k_tile_length_offset_bytes, true);
+	return k_tile_header_bytes + word_count * k_bytes_per_word;
+}
+
+function join_bytes(first, second)
+{
+	const joined = new Uint8Array(first.length + second.length);
+	joined.set(first);
+	joined.set(second, first.length);
+	return joined;
+}
+
+async function* stream_city_tiles()
+{
+	const reader = (await open_unzipped_stream(k_city_url)).getReader();
+	let unread_bytes = new Uint8Array();
+	while (true)
+	{
+		const { done, value } = await reader.read();
+		if (done)
+		{
+			break;
+		}
+		unread_bytes = join_bytes(unread_bytes, value);
+		while (unread_bytes.length >= tile_byte_length(unread_bytes))
+		{
+			const byte_length = tile_byte_length(unread_bytes);
+			yield unread_bytes.subarray(0, byte_length);
+			unread_bytes = unread_bytes.subarray(byte_length);
+		}
+	}
+	if (unread_bytes.length)
+	{
+		throw new Error("The city file ended in the middle of a tile.");
+	}
 }
 
 function place_label(place, x_fraction, y_fraction, is_visible)
@@ -70,7 +123,7 @@ async function start()
 	const resolve_reference = (_, value) => (value && typeof value === "object" && "ref" in value ? gpu_objects[value.ref] : value);
 	const read_descriptor = (address, length) => JSON.parse(read_text(address, length), resolve_reference);
 
-	const pending_city = fetch_unzipped(k_city_url);
+	const pending_skyline = fetch_unzipped(k_skyline_url);
 	const { instance } = await WebAssembly.instantiateStreaming(fetch(k_wasm_url), {
 		env:
 		{
@@ -163,14 +216,18 @@ async function start()
 		}
 		return address;
 	};
-	const city = await pending_city;
+	const skyline = await pending_skyline;
 	const world = allocate(wasm.world_size());
 	const height_grid_length = wasm.world_grid_len();
 	const height_grid_slice = [allocate(height_grid_length * k_bytes_per_float), height_grid_length];
-	const city_address = allocate(city.length);
-	new Uint8Array(wasm.memory.buffer).set(city, city_address);
-	wasm.world_init(world, ...height_grid_slice, city_address, city.length / k_bytes_per_word);
-	wasm.blood_free(city_address, city.length);
+	const with_words_in_wasm = (bytes, use_words) =>
+	{
+		const address = allocate(bytes.length);
+		new Uint8Array(wasm.memory.buffer).set(bytes, address);
+		use_words(address, bytes.length / k_bytes_per_word);
+		wasm.blood_free(address, bytes.length);
+	};
+	with_words_in_wasm(skyline, (address, word_count) => wasm.world_init(world, ...height_grid_slice, address, word_count));
 
 	const travel = (place) =>
 	{
@@ -199,10 +256,25 @@ async function start()
 	};
 
 	document.body.classList.add("is-live");
-	const ring_loaded = load_ring_tile_by_tile(allocate, wasm, world).catch(console.error);
+	const load_rest_of_map = async () =>
+	{
+		let frame_deadline = 0;
+		for await (const tile of stream_city_tiles())
+		{
+			if (performance.now() > frame_deadline)
+			{
+				await new Promise(requestAnimationFrame);
+				frame_deadline = performance.now() + k_tile_budget_milliseconds;
+			}
+			with_words_in_wasm(tile, (address, word_count) => wasm.world_add_city_tile(world, ...height_grid_slice, address, word_count));
+		}
+		wasm.world_finish_city(world);
+		await load_ring_tile_by_tile(allocate, wasm, world);
+	};
+	const map_loaded = load_rest_of_map().catch(console.error);
 	if (page_parameters.has("flythru"))
 	{
-		await ring_loaded;
+		await map_loaded;
 		await run_flythru_benchmark({
 			length_seconds: wasm.world_flythru_length(),
 			configure(resolution_scale, entry_points_to_skip)
