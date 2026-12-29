@@ -1,174 +1,292 @@
 namespace world
 
-const HANCOCK_PLACE: u64 = 0
-const SEARS_PLACE: u64 = 1
-const REGIS_PLACE: u64 = 2
+const k_hancock_place: u64 = 0
+const k_sears_place: u64 = 1
+const k_regis_place: u64 = 2
+const k_place_count: u64 = 3
 
-/// A landmark that opens a page. The order matches `PLACES` in world.js, and the shader's `glow`.
 @derive(Copy)
-struct Place {
+struct Place
+{
     x: f32
     z: f32
-    /// Roof height above the street, and how far from the middle a click still counts.
     height: f32
-    radius: f32
-    label_y: f32
-    /// Where the camera stops, relative to the tower's foot, and the height it looks at.
-    stop: math.Vec3
-    look_y: f32
+    pick_radius: f32
+    label_height: f32
+    camera_offset: math.Vec3
+    camera_target_height: f32
 }
 
-const PLACES: [Place; 3] = [
-    Place { x: 157.7, z: -1536.0, height: 344.0, radius: 42.0, label_y: 475.0, stop: math.Vec3 { x: 560.0, y: 300.0, z: 330.0 }, look_y: 215.0 },
-    Place { x: -904.0, z: 681.0, height: 442.0, radius: 40.0, label_y: 545.0, stop: math.Vec3 { x: 640.0, y: 400.0, z: 260.0 }, look_y: 320.0 },
-    Place { x: 621.0, z: -250.0, height: 363.0, radius: 42.0, label_y: 385.0, stop: math.Vec3 { x: 520.0, y: 250.0, z: 300.0 }, look_y: 200.0 },
+const k_places: [Place; 3] = [
+    Place { x: 157.7, z: -1536.0, height: 344.0, pick_radius: 42.0, label_height: 475.0, camera_offset: math.Vec3 { x: 560.0, y: 300.0, z: 330.0 }, camera_target_height: 215.0 },
+    Place { x: -904.0, z: 681.0, height: 442.0, pick_radius: 40.0, label_height: 545.0, camera_offset: math.Vec3 { x: 640.0, y: 400.0, z: 260.0 }, camera_target_height: 320.0 },
+    Place { x: 621.0, z: -250.0, height: 363.0, pick_radius: 42.0, label_height: 385.0, camera_offset: math.Vec3 { x: 520.0, y: 250.0, z: 300.0 }, camera_target_height: 200.0 },
 ]
 
-/// A point on the Hancock's face: `u` across it in -1..1, `t` from the street to the roof.
-fn hancock_point(face: u64, u: f32, t: f32, out: f32) -> math.Vec3 {
-    let p = PLACES[HANCOCK_PLACE]
-    // 80 by 50 m at the street, narrowing to 49 by 31 m at the roof.
-    let w = std.f32.lerp(40.0, 24.6, t) + out
-    let d = std.f32.lerp(25.0, 15.7, t) + out
-    let y = STREET_LEVEL + t * p.height
-    match face {
-        0 => v3(p.x + u * w, y, p.z + d)
-        1 => v3(p.x + w, y, p.z - u * d)
-        2 => v3(p.x - u * w, y, p.z - d)
-        _ => v3(p.x - w, y, p.z + u * d)
+const k_hancock_base_half_width: f32 = 40.0
+const k_hancock_base_half_depth: f32 = 25.0
+const k_hancock_roof_half_width: f32 = 24.6
+const k_hancock_roof_half_depth: f32 = 15.7
+const k_hancock_wide_face_length: f32 = 81.0
+const k_hancock_narrow_face_length: f32 = 51.0
+const k_hancock_seed: u32 = 5
+const k_hancock_skin_color: u32 = 0x34373c
+const k_hancock_steel_color: u32 = 0x202226
+const k_hancock_corner_radii: math.Vec2 = math.Vec2 { x: 1.1, y: 1.0 }
+const k_hancock_brace_rows: u64 = 11
+const k_hancock_brace_offset: f32 = 0.3
+const k_hancock_brace_radius: f32 = 1.0
+const k_hancock_belt_radius: f32 = 0.9
+const k_square_beam_sides: u64 = 4
+
+const k_mast_color: u32 = 0xd8d8d6
+const k_mast_positions_x: [f32; 2] = [142.0, 173.4]
+const k_mast_base_length: f32 = 40.0
+const k_mast_top_height: f32 = 457.0
+const k_mast_base_radii: math.Vec2 = math.Vec2 { x: 2.4, y: 1.8 }
+const k_mast_base_sides: u64 = 8
+const k_mast_tip_radii: math.Vec2 = math.Vec2 { x: 1.2, y: 0.4 }
+const k_mast_tip_sides: u64 = 6
+
+fn hancock_point(face_index: u64, across: f32, height_fraction: f32, outward_offset: f32) -> math.Vec3
+{
+    let place = k_places[k_hancock_place]
+    let half_width = std.f32.lerp(k_hancock_base_half_width, k_hancock_roof_half_width, height_fraction) + outward_offset
+    let half_depth = std.f32.lerp(k_hancock_base_half_depth, k_hancock_roof_half_depth, height_fraction) + outward_offset
+    let y = k_street_level_meters + height_fraction * place.height
+    match face_index
+    {
+        0 => vec3(place.x + across * half_width, y, place.z + half_depth)
+        1 => vec3(place.x + half_width, y, place.z - across * half_depth)
+        2 => vec3(place.x - across * half_width, y, place.z - half_depth)
+        _ => vec3(place.x - half_width, y, place.z + across * half_depth)
     }
 }
 
-fn hancock(mut m: Mesh, mut grid: [f32]) {
-    let p = PLACES[HANCOCK_PLACE]
-    let skin = paint(HANCOCK, rgb(0x34373c), 5)
-    let steel = paint(PLAIN, rgb(0x202226), 0)
-    for face in 0..4u64 {
-        m.wall(hancock_point(face, -1.0, 0.0, 0.0), hancock_point(face, 1.0, 0.0, 0.0), hancock_point(face, 1.0, 1.0, 0.0), hancock_point(face, -1.0, 1.0, 0.0), skin, 0.0, if face % 2 == 0 { 81.0 } else { 51.0 })
-        m.beam(hancock_point(face, 1.0, 0.0, 0.0), hancock_point(face, 1.0, 1.0, 0.0), 1.1, 1.0, 4, steel)
-        // Five and a half braces up each side.
-        for i in 0..11u64 {
-            let t0 = i.to_f32() / 11.0
-            let t1 = (i.to_f32() + 1.0) / 11.0
-            let u0: f32 = if i % 2 == 0 { 1.0 } else { 0.0 }
-            let u1 = 1.0f32 - u0
-            for flip in [-1.0f32, 1.0] {
-                m.beam(hancock_point(face, u0 * flip, t0, 0.3), hancock_point(face, u1 * flip, t1, 0.3), 1.0, 1.0, 4, steel)
-            }
-            if i % 2 == 0 {
-                m.beam(hancock_point(face, -1.0, t0, 0.3), hancock_point(face, 1.0, t0, 0.3), 0.9, 0.9, 4, steel)
-            }
+fn add_hancock_brace_row(mut mesh: Mesh, face_index: u64, row: u64, steel: f32)
+{
+    let low_fraction = row.to_f32() / k_hancock_brace_rows.to_f32()
+    let high_fraction = (row.to_f32() + 1.0) / k_hancock_brace_rows.to_f32()
+    let starts_at_corner = row % 2 == 0
+    let low_across: f32 = if starts_at_corner
+    {
+        1.0
+    }
+    else
+    {
+        0.0
+    }
+    let high_across = 1.0f32 - low_across
+    for mirror_sign in [-1.0f32, 1.0]
+    {
+        mesh.beam(hancock_point(face_index, low_across * mirror_sign, low_fraction, k_hancock_brace_offset), hancock_point(face_index, high_across * mirror_sign, high_fraction, k_hancock_brace_offset), k_hancock_brace_radius, k_hancock_brace_radius, k_square_beam_sides, steel)
+    }
+    if starts_at_corner
+    {
+        mesh.beam(hancock_point(face_index, -1.0, low_fraction, k_hancock_brace_offset), hancock_point(face_index, 1.0, low_fraction, k_hancock_brace_offset), k_hancock_belt_radius, k_hancock_belt_radius, k_square_beam_sides, steel)
+    }
+}
+
+fn add_hancock(mut mesh: Mesh, mut height_grid: [f32])
+{
+    let place = k_places[k_hancock_place]
+    let skin = pack_paint(k_style_hancock, rgb555(k_hancock_skin_color), k_hancock_seed)
+    let steel = pack_paint(k_style_plain, rgb555(k_hancock_steel_color), 0)
+    for face_index in 0..4u64
+    {
+        let face_length = if face_index % 2 == 0
+        {
+            k_hancock_wide_face_length
+        }
+        else
+        {
+            k_hancock_narrow_face_length
+        }
+        mesh.wall(hancock_point(face_index, -1.0, 0.0, 0.0), hancock_point(face_index, 1.0, 0.0, 0.0), hancock_point(face_index, 1.0, 1.0, 0.0), hancock_point(face_index, -1.0, 1.0, 0.0), skin, 0.0, face_length)
+        mesh.beam(hancock_point(face_index, 1.0, 0.0, 0.0), hancock_point(face_index, 1.0, 1.0, 0.0), k_hancock_corner_radii.x, k_hancock_corner_radii.y, k_square_beam_sides, steel)
+        for row in 0..k_hancock_brace_rows
+        {
+            add_hancock_brace_row(mut mesh, face_index, row, steel)
         }
     }
-    m.quad(hancock_point(0, -1.0, 1.0, 0.0), hancock_point(0, 1.0, 1.0, 0.0), hancock_point(2, -1.0, 1.0, 0.0), hancock_point(2, 1.0, 1.0, 0.0), steel)
-    let mast = paint(PLAIN, rgb(0xd8d8d6), 0)
-    for x in [142.0f32, 173.4] {
-        let roof = STREET_LEVEL + p.height
-        m.beam(v3(x, roof, p.z), v3(x, roof + 40.0, p.z), 2.4, 1.8, 8, mast)
-        m.beam(v3(x, roof + 40.0, p.z), v3(x, STREET_LEVEL + 457.0, p.z), 1.2, 0.4, 6, mast)
+    mesh.quad(hancock_point(0, -1.0, 1.0, 0.0), hancock_point(0, 1.0, 1.0, 0.0), hancock_point(2, -1.0, 1.0, 0.0), hancock_point(2, 1.0, 1.0, 0.0), steel)
+    let mast_paint = pack_paint(k_style_plain, rgb555(k_mast_color), 0)
+    let mast_top = k_street_level_meters + k_mast_top_height
+    for mast_x in k_mast_positions_x
+    {
+        let roof_y = k_street_level_meters + place.height
+        mesh.beam(vec3(mast_x, roof_y, place.z), vec3(mast_x, roof_y + k_mast_base_length, place.z), k_mast_base_radii.x, k_mast_base_radii.y, k_mast_base_sides, mast_paint)
+        mesh.beam(vec3(mast_x, roof_y + k_mast_base_length, place.z), vec3(mast_x, mast_top, place.z), k_mast_tip_radii.x, k_mast_tip_radii.y, k_mast_tip_sides, mast_paint)
     }
-    let corners = [math.Vec2.new(p.x - 40.0, p.z - 25.0), math.Vec2.new(p.x + 40.0, p.z - 25.0), math.Vec2.new(p.x + 40.0, p.z + 25.0), math.Vec2.new(p.x - 40.0, p.z + 25.0)]
-    raise_tri(mut grid, corners[0], corners[1], corners[2], STREET_LEVEL + 457.0)
-    raise_tri(mut grid, corners[0], corners[2], corners[3], STREET_LEVEL + 457.0)
+    let north_west = math.Vec2.new(place.x - k_hancock_base_half_width, place.z - k_hancock_base_half_depth)
+    let north_east = math.Vec2.new(place.x + k_hancock_base_half_width, place.z - k_hancock_base_half_depth)
+    let south_east = math.Vec2.new(place.x + k_hancock_base_half_width, place.z + k_hancock_base_half_depth)
+    let south_west = math.Vec2.new(place.x - k_hancock_base_half_width, place.z + k_hancock_base_half_depth)
+    raise_triangle(mut height_grid, north_west, north_east, south_east, mast_top)
+    raise_triangle(mut height_grid, north_west, south_east, south_west, mast_top)
 }
 
-/// How far one of the St. Regis' stems reaches, against its footprint, at a corner between
-/// modules. The stems flare in and out in turn, so where one is wide its neighbour is narrow.
-fn regis_flare(top: f32, corner: u64) -> math.Vec2 {
-    let odd: u64 = if top > 200.0 && top < 300.0 { 1 } else { 0 }
-    if (corner + odd) % 2 == 0 { math.Vec2.new(0.94, 0.84) } else { math.Vec2.new(1.08, 1.05) }
+const k_regis_module_height: f32 = 45.4
+const k_regis_middle_stem_min_top: f32 = 200.0
+const k_regis_middle_stem_max_top: f32 = 300.0
+const k_regis_narrow_scale: math.Vec2 = math.Vec2 { x: 0.94, y: 0.84 }
+const k_regis_wide_scale: math.Vec2 = math.Vec2 { x: 1.08, y: 1.05 }
+const k_regis_window_bay: f32 = 1.5
+
+fn regis_flare(stem_top: f32, module_edge: u64) -> math.Vec2
+{
+    let is_middle_stem = stem_top > k_regis_middle_stem_min_top && stem_top < k_regis_middle_stem_max_top
+    let is_even_edge = module_edge % 2 == 0
+    if is_even_edge != is_middle_stem
+    {
+        return k_regis_narrow_scale
+    }
+    k_regis_wide_scale
 }
 
-/// Twelve floors of the St. Regis.
-const REGIS_MODULE: f32 = 45.4
-
-fn regis_corner(p: math.Vec2, middle: math.Vec2, top: f32, corner: u64, y: f32) -> math.Vec3 {
-    let s = regis_flare(top, corner)
-    v3(middle.x + (p.x - middle.x) * s.x, y, middle.y + (p.y - middle.y) * s.y)
+fn regis_corner(footprint_point: math.Vec2, center: math.Vec2, stem_top: f32, module_edge: u64, y: f32) -> math.Vec3
+{
+    let flare = regis_flare(stem_top, module_edge)
+    vec3(center.x + (footprint_point.x - center.x) * flare.x, y, center.y + (footprint_point.y - center.y) * flare.y)
 }
 
-/// One wall of a stem, over its whole height.
-fn regis_wall(mut m: Mesh, a: math.Vec2, b: math.Vec2, middle: math.Vec2, top: f32, look: f32) {
-    let modules = ((top - STREET_LEVEL) / REGIS_MODULE + 0.5).to_u64()
-    for i in 0..modules {
-        let y0 = STREET_LEVEL + i.to_f32() * REGIS_MODULE
-        let y1 = if i + 1 == modules { top } else { y0 + REGIS_MODULE }
-        m.wall(
-            regis_corner(a, middle, top, i, y0),
-            regis_corner(b, middle, top, i, y0),
-            regis_corner(b, middle, top, i + 1, y1),
-            regis_corner(a, middle, top, i + 1, y1),
-            look,
+fn add_regis_wall(mut mesh: Mesh, wall_start: math.Vec2, wall_end: math.Vec2, center: math.Vec2, stem_top: f32, paint: f32)
+{
+    let module_count = ((stem_top - k_street_level_meters) / k_regis_module_height + 0.5).to_u64()
+    for module_index in 0..module_count
+    {
+        let bottom_y = k_street_level_meters + module_index.to_f32() * k_regis_module_height
+        let top_y = if module_index + 1 == module_count
+        {
+            stem_top
+        }
+        else
+        {
+            bottom_y + k_regis_module_height
+        }
+        mesh.wall(
+            regis_corner(wall_start, center, stem_top, module_index, bottom_y),
+            regis_corner(wall_end, center, stem_top, module_index, bottom_y),
+            regis_corner(wall_end, center, stem_top, module_index + 1, top_y),
+            regis_corner(wall_start, center, stem_top, module_index + 1, top_y),
+            paint,
             0.0,
-            std.f32.round(b.sub(a).length() / 1.5) * 1.5,
+            std.f32.round(wall_end.sub(wall_start).length() / k_regis_window_bay) * k_regis_window_bay,
         )
     }
 }
 
-/// The Bean, properly Cloud Gate: the middle of its outline on the map, and half its width and length.
-const BEAN: math.Vec3 = math.Vec3 { x: 137.6, y: 3.03, z: 257.1 }
-const BEAN_REACH: math.Vec2 = math.Vec2 { x: 6.4, y: 10.0 }
+const k_bean_position: math.Vec3 = math.Vec3 { x: 137.6, y: 3.03, z: 257.1 }
+const k_bean_half_size: math.Vec2 = math.Vec2 { x: 6.4, y: 10.0 }
+const k_bean_height: f32 = 10.0
+const k_bean_arch_height: f32 = 3.7
+const k_bean_waist_height: f32 = 5.2
+const k_bean_dome_height: f32 = 4.8
+const k_bean_navel_height: f32 = 8.2
+const k_bean_rim_fraction: f32 = 0.72
+const k_bean_curl_fraction: f32 = 0.28
+const k_bean_dome_part: u32 = 1
+const k_bean_curl_part: u32 = 2
+const k_bean_hollow_part: u32 = 3
+const k_bean_side_count: u64 = 72
+const k_bean_row_count: u64 = 10
+const k_bean_obstacle_offsets_x: [f32; 3] = [-5.0, 0.0, 5.0]
+const k_bean_obstacle_half_length: f32 = 8.0
 
-/// A point on the Bean, `t` of the way through one of its three parts: 1 is the dome, 2 curls
-/// in from the widest line to the rim, and 3 is the hollow beneath, up to its navel.
-/// The shader's `bean` is the same shape as a formula.
-fn bean_point(part: u32, turn: f32, t: f32) -> math.Vec3 {
-    let (x, z) = (std.f32.cos(turn), std.f32.sin(turn))
-    // The arch, highest to the east and west and down to the ground at the two ends.
-    let arch = 3.7f32 * x * x
-    let angle = t * std.f32.PI * 0.5
-    let (reach, y) = match part {
-        1 => (std.f32.sin(angle), 5.2f32 + 4.8 * std.f32.cos(angle))
-        2 => (0.72f32 + 0.28 * std.f32.cos(angle), 5.2f32 - (5.2f32 - arch) * std.f32.sin(angle))
-        _ => (0.72f32 * (1.0f32 - t), std.f32.lerp(arch, 8.2, std.f32.smoothstep(0.0, 1.0, t)))
+fn bean_point(part: u32, turn: f32, part_fraction: f32) -> math.Vec3
+{
+    let (turn_cos, turn_sin) = (std.f32.cos(turn), std.f32.sin(turn))
+    let arch_height = k_bean_arch_height * turn_cos * turn_cos
+    let angle = part_fraction * std.f32.PI * 0.5
+    let reach = k_bean_rim_fraction * (1.0f32 - part_fraction)
+    let y = std.f32.lerp(arch_height, k_bean_navel_height, std.f32.smoothstep(0.0, 1.0, part_fraction))
+    if part == k_bean_dome_part
+    {
+        reach = std.f32.sin(angle)
+        y = k_bean_waist_height + k_bean_dome_height * std.f32.cos(angle)
     }
-    BEAN.add(v3(x * reach * BEAN_REACH.x, y, z * reach * BEAN_REACH.y))
+    else if part == k_bean_curl_part
+    {
+        reach = k_bean_rim_fraction + k_bean_curl_fraction * std.f32.cos(angle)
+        y = k_bean_waist_height - (k_bean_waist_height - arch_height) * std.f32.sin(angle)
+    }
+    k_bean_position.add(vec3(turn_cos * reach * k_bean_half_size.x, y, turn_sin * reach * k_bean_half_size.y))
 }
 
-fn bean(mut m: Mesh, mut grid: [f32]) {
-    let sides: u64 = 72
-    let rows: u64 = 10
-    for part in 1..4u32 {
-        // Water with a seed: the shader makes a mirror of it.
-        let steel = paint(WATER, 0, part)
-        for i in 0..sides {
-            let a = i.to_f32() / sides.to_f32() * std.f32.TAU
-            let b = (i + 1).to_f32() / sides.to_f32() * std.f32.TAU
-            for j in 0..rows {
-                let t = j.to_f32() / rows.to_f32()
-                let u = (j + 1).to_f32() / rows.to_f32()
-                m.quad(bean_point(part, a, t), bean_point(part, b, t), bean_point(part, b, u), bean_point(part, a, u), steel)
+fn add_bean(mut mesh: Mesh, mut height_grid: [f32])
+{
+    for part in k_bean_dome_part..=k_bean_hollow_part
+    {
+        let mirror_paint = pack_paint(k_style_water, 0, part)
+        for side_index in 0..k_bean_side_count
+        {
+            let start_turn = side_index.to_f32() / k_bean_side_count.to_f32() * std.f32.TAU
+            let end_turn = (side_index + 1).to_f32() / k_bean_side_count.to_f32() * std.f32.TAU
+            for row in 0..k_bean_row_count
+            {
+                let start_fraction = row.to_f32() / k_bean_row_count.to_f32()
+                let end_fraction = (row + 1).to_f32() / k_bean_row_count.to_f32()
+                mesh.quad(bean_point(part, start_turn, start_fraction), bean_point(part, end_turn, start_fraction), bean_point(part, end_turn, end_fraction), bean_point(part, start_turn, end_fraction), mirror_paint)
             }
         }
     }
-    for x in [-5.0f32, 0.0, 5.0] {
-        raise_edge(mut grid, math.Vec2.new(BEAN.x + x, BEAN.z - 8.0), math.Vec2.new(BEAN.x + x, BEAN.z + 8.0), BEAN.y + 10.0)
+    for offset_x in k_bean_obstacle_offsets_x
+    {
+        raise_edge(mut height_grid, math.Vec2.new(k_bean_position.x + offset_x, k_bean_position.z - k_bean_obstacle_half_length), math.Vec2.new(k_bean_position.x + offset_x, k_bean_position.z + k_bean_obstacle_half_length), k_bean_position.y + k_bean_height)
     }
 }
 
-const WHEEL_RADIUS: f32 = 28.5
+const k_wheel_center_x: f32 = 1452.5
+const k_wheel_center_z: f32 = -744.7
+const k_wheel_hub_height: f32 = 31.5
+const k_wheel_radius: f32 = 28.5
+const k_wheel_top_height: f32 = 63.0
+const k_wheel_car_count: u64 = 42
+const k_wheel_steel_color: u32 = 0xe6e6e2
+const k_wheel_car_color: u32 = 0x2f5f93
+const k_wheel_rim_offsets_x: [f32; 2] = [-1.6, 1.6]
+const k_wheel_rim_radius: f32 = 0.35
+const k_wheel_spoke_radius: f32 = 0.18
+const k_wheel_spoke_sides: u64 = 3
+const k_wheel_car_height: f32 = 2.6
+const k_wheel_car_radius: f32 = 1.3
+const k_wheel_car_sides: u64 = 6
+const k_wheel_leg_offsets_x: [f32; 2] = [-4.5, 4.5]
+const k_wheel_leg_offsets_z: [f32; 2] = [-14.0, 14.0]
+const k_wheel_leg_hub_fraction: f32 = 0.4
+const k_wheel_leg_radii: math.Vec2 = math.Vec2 { x: 0.8, y: 0.6 }
+const k_wheel_leg_sides: u64 = 6
 
-/// A point on the rim, `x` metres out from its middle plane.
-fn rim(hub: math.Vec3, i: u64, x: f32) -> math.Vec3 {
-    let a = i.to_f32() * std.f32.TAU / 42.0
-    hub.add(v3(x, std.f32.sin(a) * WHEEL_RADIUS, std.f32.cos(a) * WHEEL_RADIUS))
+fn wheel_rim_point(hub: math.Vec3, car_index: u64, offset_x: f32) -> math.Vec3
+{
+    let angle = car_index.to_f32() * std.f32.TAU / k_wheel_car_count.to_f32()
+    hub.add(vec3(offset_x, std.f32.sin(angle) * k_wheel_radius, std.f32.cos(angle) * k_wheel_radius))
 }
 
-/// The Centennial Wheel on Navy Pier.
-fn wheel(mut m: Mesh, mut grid: [f32]) {
-    let hub = v3(1452.5, STREET_LEVEL + 31.5, -744.7)
-    let steel = paint(PLAIN, rgb(0xe6e6e2), 0)
-    let blue = paint(PLAIN, rgb(0x2f5f93), 0)
-    for i in 0..42u64 {
-        for x in [-1.6f32, 1.6] {
-            m.beam(rim(hub, i, x), rim(hub, i + 1, x), 0.35, 0.35, 4, steel)
-            if i % 2 == 0 { m.beam(hub.add(v3(x, 0.0, 0.0)), rim(hub, i, x), 0.18, 0.18, 3, steel) }
+fn add_centennial_wheel(mut mesh: Mesh, mut height_grid: [f32])
+{
+    let hub = vec3(k_wheel_center_x, k_street_level_meters + k_wheel_hub_height, k_wheel_center_z)
+    let steel = pack_paint(k_style_plain, rgb555(k_wheel_steel_color), 0)
+    let car_paint = pack_paint(k_style_plain, rgb555(k_wheel_car_color), 0)
+    for car_index in 0..k_wheel_car_count
+    {
+        for offset_x in k_wheel_rim_offsets_x
+        {
+            mesh.beam(wheel_rim_point(hub, car_index, offset_x), wheel_rim_point(hub, car_index + 1, offset_x), k_wheel_rim_radius, k_wheel_rim_radius, k_square_beam_sides, steel)
+            if car_index % 2 == 0
+            {
+                mesh.beam(hub.add(vec3(offset_x, 0.0, 0.0)), wheel_rim_point(hub, car_index, offset_x), k_wheel_spoke_radius, k_wheel_spoke_radius, k_wheel_spoke_sides, steel)
+            }
         }
-        let car = rim(hub, i, 0.0)
-        m.beam(car.add(v3(0.0, -2.6, 0.0)), car, 1.3, 1.3, 6, blue)
+        let car_top = wheel_rim_point(hub, car_index, 0.0)
+        mesh.beam(car_top.add(vec3(0.0, -k_wheel_car_height, 0.0)), car_top, k_wheel_car_radius, k_wheel_car_radius, k_wheel_car_sides, car_paint)
     }
-    for x in [-4.5f32, 4.5] {
-        for z in [-14.0f32, 14.0] { m.beam(v3(hub.x + x, STREET_LEVEL, hub.z + z), hub.add(v3(x * 0.4, 0.0, 0.0)), 0.8, 0.6, 6, steel) }
+    for offset_x in k_wheel_leg_offsets_x
+    {
+        for offset_z in k_wheel_leg_offsets_z
+        {
+            mesh.beam(vec3(hub.x + offset_x, k_street_level_meters, hub.z + offset_z), hub.add(vec3(offset_x * k_wheel_leg_hub_fraction, 0.0, 0.0)), k_wheel_leg_radii.x, k_wheel_leg_radii.y, k_wheel_leg_sides, steel)
+        }
     }
-    raise_edge(mut grid, math.Vec2.new(hub.x, hub.z - WHEEL_RADIUS), math.Vec2.new(hub.x, hub.z + WHEEL_RADIUS), STREET_LEVEL + 63.0)
+    raise_edge(mut height_grid, math.Vec2.new(hub.x, hub.z - k_wheel_radius), math.Vec2.new(hub.x, hub.z + k_wheel_radius), k_street_level_meters + k_wheel_top_height)
 }

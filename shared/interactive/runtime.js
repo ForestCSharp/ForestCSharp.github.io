@@ -1,140 +1,169 @@
 import * as THREE from "three";
+import { k_background_color } from "./scene-tools.js?v=20261229a";
 
-const CONTEXT_ATTRIBUTES = {
+const k_context_attributes = {
 	alpha: true,
 	antialias: true,
 	depth: true,
 	powerPreference: "high-performance"
 };
 
-class SharedRenderRuntime {
-	constructor() {
-		this.canvas = document.createElement("canvas");
-		this.canvas.setAttribute("aria-hidden", "true");
-		this.canvas.className = "cg-demo__shared-canvas";
+const k_max_delta_seconds = 0.05;
+const k_max_pixel_ratio = 2;
+const k_milliseconds_per_second = 1000;
 
-		const context = this.canvas.getContext("webgl2", CONTEXT_ATTRIBUTES);
-		if (!context) {
+class SharedRenderRuntime
+{
+	constructor()
+	{
+		this.m_canvas = document.createElement("canvas");
+		this.m_canvas.setAttribute("aria-hidden", "true");
+		this.m_canvas.className = "cg-demo__shared-canvas";
+
+		const context = this.m_canvas.getContext("webgl2", k_context_attributes);
+		if (!context)
+		{
 			throw new Error("WebGL2 is not available in this browser.");
 		}
 
-		this.renderer = new THREE.WebGLRenderer({
-			canvas: this.canvas,
+		this.m_renderer = new THREE.WebGLRenderer({
+			canvas: this.m_canvas,
 			context,
 			alpha: true,
 			antialias: true
 		});
-		this.renderer.setPixelRatio(1);
-		this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-		this.clients = new Set();
-		this.framePending = false;
-		this.lastTime = undefined;
-		this.reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+		this.m_renderer.setPixelRatio(1);
+		this.m_renderer.outputColorSpace = THREE.SRGBColorSpace;
+		this.m_clients = new Set();
+		this.m_is_frame_pending = false;
+		this.m_last_time_milliseconds = undefined;
+		this.m_reduced_motion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
-		document.addEventListener("visibilitychange", () => {
-			this.lastTime = undefined;
-			if (!document.hidden) {
-				this.clients.forEach((client) => client.invalidate());
+		document.addEventListener("visibilitychange", () =>
+		{
+			this.m_last_time_milliseconds = undefined;
+			if (!document.hidden)
+			{
+				this.m_clients.forEach((client) => client.invalidate());
 			}
 		});
 
-		this.reducedMotion.addEventListener("change", () => {
-			this.clients.forEach((client) => client.invalidate());
+		this.m_reduced_motion.addEventListener("change", () =>
+		{
+			this.m_clients.forEach((client) => client.invalidate());
 		});
 	}
 
-	register(client) {
-		this.clients.add(client);
+	register(client)
+	{
+		this.m_clients.add(client);
 		this.invalidate(client);
 	}
 
-	unregister(client) {
-		this.clients.delete(client);
+	unregister(client)
+	{
+		this.m_clients.delete(client);
 	}
 
-	invalidate(client) {
-		client.dirty = true;
-		this.requestFrame();
+	invalidate(client)
+	{
+		client.is_dirty = true;
+		this.request_frame();
 	}
 
-	requestFrame() {
-		if (this.framePending || document.hidden) {
+	request_frame()
+	{
+		if (this.m_is_frame_pending || document.hidden)
+		{
 			return;
 		}
 
-		this.framePending = true;
-		requestAnimationFrame((time) => this.renderFrame(time));
+		this.m_is_frame_pending = true;
+		requestAnimationFrame((time_milliseconds) => this.render_frame(time_milliseconds));
 	}
 
-	renderFrame(time) {
-		this.framePending = false;
-		const delta = this.lastTime === undefined ? 0 : Math.min((time - this.lastTime) / 1000, 0.05);
-		this.lastTime = time;
-		let needsAnotherFrame = false;
+	render_frame(time_milliseconds)
+	{
+		this.m_is_frame_pending = false;
+		const delta_seconds = this.m_last_time_milliseconds === undefined ? 0 : Math.min((time_milliseconds - this.m_last_time_milliseconds) / k_milliseconds_per_second, k_max_delta_seconds);
+		this.m_last_time_milliseconds = time_milliseconds;
+		let needs_another_frame = false;
 
-		for (const client of this.clients) {
-			const canAnimate = client.animating && !this.reducedMotion.matches;
-			if (!client.visible || (!client.dirty && !canAnimate)) {
+		for (const client of this.m_clients)
+		{
+			const can_animate = client.is_animating && !this.m_reduced_motion.matches;
+			if (!client.is_visible || (!client.is_dirty && !can_animate))
+			{
 				continue;
 			}
 
-			client.dirty = false;
+			client.is_dirty = false;
 
-			try {
-				this.renderClient(client, time / 1000, delta);
-			} catch (error) {
-				client.handleRenderError(error);
+			try
+			{
+				this.render_client(client, time_milliseconds / k_milliseconds_per_second, delta_seconds);
+			}
+			catch (error)
+			{
+				client.handle_render_error(error);
 			}
 
-			needsAnotherFrame ||= canAnimate && client.visible;
+			needs_another_frame ||= can_animate && client.is_visible;
 		}
 
-		if (needsAnotherFrame) {
-			this.requestFrame();
-		} else {
-			this.lastTime = undefined;
+		if (needs_another_frame)
+		{
+			this.request_frame();
+		}
+		else
+		{
+			this.m_last_time_milliseconds = undefined;
 		}
 	}
 
-	renderClient(client, time, delta) {
-		const size = client.getRenderSize();
-		if (!size || size.width < 1 || size.height < 1) {
+	render_client(client, time_seconds, delta_seconds)
+	{
+		const size = client.get_render_size();
+		if (!size || size.width < 1 || size.height < 1)
+		{
 			return;
 		}
 
-		const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+		const pixel_ratio = Math.min(window.devicePixelRatio || 1, k_max_pixel_ratio);
 		const width = Math.max(1, Math.round(size.width));
 		const height = Math.max(1, Math.round(size.height));
-		const desiredBufferWidth = Math.max(1, Math.round(width * pixelRatio));
-		const desiredBufferHeight = Math.max(1, Math.round(height * pixelRatio));
-		this.renderer.setPixelRatio(1);
-		this.renderer.setSize(desiredBufferWidth, desiredBufferHeight, false);
-		const bufferWidth = this.canvas.width;
-		const bufferHeight = this.canvas.height;
-		this.renderer.setViewport(0, 0, bufferWidth, bufferHeight);
-		this.renderer.setScissorTest(false);
-		this.renderer.autoClear = true;
-		this.renderer.setClearColor(0x0a0f10, 1);
+		const desired_buffer_width = Math.max(1, Math.round(width * pixel_ratio));
+		const desired_buffer_height = Math.max(1, Math.round(height * pixel_ratio));
+		this.m_renderer.setPixelRatio(1);
+		this.m_renderer.setSize(desired_buffer_width, desired_buffer_height, false);
+		const buffer_width = this.m_canvas.width;
+		const buffer_height = this.m_canvas.height;
+		this.m_renderer.setViewport(0, 0, buffer_width, buffer_height);
+		this.m_renderer.setScissorTest(false);
+		this.m_renderer.autoClear = true;
+		this.m_renderer.setClearColor(k_background_color, 1);
 
 		client.render({
-			renderer: this.renderer,
+			renderer: this.m_renderer,
 			width,
 			height,
-			bufferWidth,
-			bufferHeight,
-			pixelRatio,
-			time,
-			delta
+			buffer_width,
+			buffer_height,
+			pixel_ratio,
+			time_seconds,
+			delta_seconds
 		});
 
-		client.copyFrame(this.canvas, bufferWidth, bufferHeight);
+		client.copy_frame(this.m_canvas, buffer_width, buffer_height);
 	}
 }
 
 let runtime;
 
-export function getRuntime() {
-	if (!runtime) {
+export function get_runtime()
+{
+	if (!runtime)
+	{
 		runtime = new SharedRenderRuntime();
 	}
 	return runtime;

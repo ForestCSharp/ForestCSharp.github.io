@@ -1,132 +1,197 @@
-// The browser half of the world. Blood (world.wasm) owns the scene, camera and every draw.
-// This file lends it WebGPU and passes input along.
-// The map in city.bin.gz comes from data/build_city.py.
-
-const PLACES = ["blog", "resume", "about"]; // Hancock, Sears, St. Regis: the order of PLACES in landmarks.blood.
+const k_places = ["blog", "resume", "about"];
+const k_no_place = -1;
+const k_bytes_per_float = 4;
+const k_bytes_per_word = 2;
+const k_bytes_per_megabyte = 2 ** 20;
+const k_milliseconds_per_second = 1000;
+const k_vertices_per_triangle = 3;
+const k_million = 1e6;
+const k_label_margin_pixels = 8;
+const k_allocation_alignment = 16;
+const k_max_pixel_ratio = 2;
+const k_min_pixel_ratio = 0.7;
+const k_wasm_url = "/world/world.wasm";
+const k_city_url = "/world/city.bin.gz";
+const k_ring_url = "/world/ring.bin.gz";
+const k_page_style_url = "/world/page.css";
 
 const canvas = document.querySelector("#world");
-const labels = PLACES.map((name) => document.querySelector(`[data-place="${name}"]`));
+const labels = k_places.map((name) => document.querySelector(`[data-place="${name}"]`));
 const popup = document.querySelector("#page");
-const still = matchMedia("(prefers-reduced-motion: reduce)");
+const stats_panel = document.querySelector("#stats");
+const reduced_motion = matchMedia("(prefers-reduced-motion: reduce)");
+const page_parameters = new URLSearchParams(location.search);
 
-async function start() {
+async function fetch_unzipped(url)
+{
+	const response = await fetch(url);
+	if (!response.ok)
+	{
+		throw new Error(`The request for ${url} failed with ${response.status}.`);
+	}
+	return new Uint8Array(await new Response(response.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
+}
+
+function place_label(place, x_fraction, y_fraction, is_visible)
+{
+	const label = labels[place];
+	label.hidden = !is_visible || x_fraction < 0 || x_fraction > 1;
+	label.style.translate = `clamp(${k_label_margin_pixels}px, ${x_fraction * canvas.clientWidth}px - 50%, 100vw - 100% - ${k_label_margin_pixels}px) calc(${y_fraction * canvas.clientHeight}px - 100%)`;
+}
+
+async function start()
+{
 	const adapter = await navigator.gpu?.requestAdapter();
-	if (!adapter) {
+	if (!adapter)
+	{
 		throw new Error("WebGPU is not available.");
 	}
-	const timed = adapter.features.has("timestamp-query");
-	const device = await adapter.requestDevice({ requiredFeatures: timed ? ["timestamp-query"] : [] });
-	device.lost.then(showFallback);
+	const has_gpu_timer = adapter.features.has("timestamp-query");
+	const device = await adapter.requestDevice({ requiredFeatures: has_gpu_timer ? ["timestamp-query"] : [] });
+	device.lost.then(show_fallback);
 	device.addEventListener("uncapturederror", (event) => console.error(event.error.message));
 
 	const context = canvas.getContext("webgpu");
 	context.configure({ device, format: "bgra8unorm", alphaMode: "opaque" });
 
-	const handles = [null]; // Handle 0 is the canvas, filled in as each frame needs it.
-	const sizes = new Map(); // The bytes of each buffer and texture, because browsers do not tell.
-	const stats = createStats(device, timed);
-	let reading = null; // The GPU times of the latest frame, once they arrive.
+	const k_canvas_handle = 0;
+	const gpu_objects = [null];
+	const allocated_bytes = new Map();
+	const vertex_entry_points = new Map();
+	const stats = create_stats(device, has_gpu_timer);
+	let latest_pass_times = null;
 	let encoder = null;
 	let pass = null;
-	const entries = new Map(); // The vertex shader of each pipeline, to tell /?flythru what is drawn.
-	let left = []; // The vertex shaders whose draws it leaves out.
-	let skipping = false;
+	let skipped_entry_points = [];
+	let is_skipping_draws = false;
 
 	let wasm;
-	const text = (at, length) => new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, at, length));
-	const describe = (at, length) =>
-		JSON.parse(text(at, length), (_, value) => (value && typeof value === "object" && "ref" in value ? handles[value.ref] : value));
+	const read_text = (address, length) => new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, address, length));
+	const resolve_reference = (_, value) => (value && typeof value === "object" && "ref" in value ? gpu_objects[value.ref] : value);
+	const read_descriptor = (address, length) => JSON.parse(read_text(address, length), resolve_reference);
 
-	const unzip = async (path) => {
-		const response = await fetch(path);
-		if (!response.ok) {
-			throw new Error(`The request for ${path} failed with ${response.status}.`);
-		}
-		return new Uint8Array(await new Response(response.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer());
-	};
-	const map = unzip("/world/city.bin.gz");
-	const { instance } = await WebAssembly.instantiateStreaming(fetch("/world/world.wasm"), {
-		env: {
-			gpu_create(kind, kindLength, at, length) {
-				const description = describe(at, length);
-				const handle = handles.push(device[text(kind, kindLength)](description)) - 1;
-				entries.set(handle, description.vertex?.entryPoint);
-				if (description.size) {
-					sizes.set(handle, bytesOf(description));
+	const pending_city = fetch_unzipped(k_city_url);
+	const { instance } = await WebAssembly.instantiateStreaming(fetch(k_wasm_url), {
+		env:
+		{
+			gpu_create(kind_address, kind_length, address, length)
+			{
+				const descriptor = read_descriptor(address, length);
+				const create_method = read_text(kind_address, kind_length);
+				const handle = gpu_objects.push(device[create_method](descriptor)) - 1;
+				vertex_entry_points.set(handle, descriptor.vertex?.entryPoint);
+				if (descriptor.size)
+				{
+					allocated_bytes.set(handle, resource_bytes(descriptor));
 				}
 				return handle;
 			},
-			gpu_view: (texture) => handles.push(handles[texture].createView()) - 1,
-			gpu_destroy(handle) {
-				handles[handle].destroy?.(); // Views have nothing to destroy.
-				handles[handle] = null;
-				sizes.delete(handle);
+			gpu_view(texture)
+			{
+				return gpu_objects.push(gpu_objects[texture].createView()) - 1;
 			},
-			gpu_write: (buffer, offset, at, length) => device.queue.writeBuffer(handles[buffer], offset, wasm.memory.buffer, at, length * 4),
-			gpu_write_words: (buffer, at, length) => device.queue.writeBuffer(handles[buffer], 0, wasm.memory.buffer, at, length * 2),
-			gpu_begin_pass(at, length) {
+			gpu_destroy(handle)
+			{
+				gpu_objects[handle].destroy?.();
+				gpu_objects[handle] = null;
+				allocated_bytes.delete(handle);
+			},
+			gpu_write(buffer, offset_bytes, address, float_count)
+			{
+				device.queue.writeBuffer(gpu_objects[buffer], offset_bytes, wasm.memory.buffer, address, float_count * k_bytes_per_float);
+			},
+			gpu_write_words(buffer, address, word_count)
+			{
+				device.queue.writeBuffer(gpu_objects[buffer], 0, wasm.memory.buffer, address, word_count * k_bytes_per_word);
+			},
+			gpu_begin_pass(address, length)
+			{
 				encoder ??= device.createCommandEncoder();
-				handles[0] = context.getCurrentTexture().createView();
-				const description = describe(at, length);
-				pass = encoder.beginRenderPass({ ...description, ...stats.pass(description.label) });
+				gpu_objects[k_canvas_handle] = context.getCurrentTexture().createView();
+				const descriptor = read_descriptor(address, length);
+				pass = encoder.beginRenderPass({ ...descriptor, ...stats.pass_timestamps(descriptor.label) });
 			},
-			gpu_set_pipeline(pipeline) {
-				skipping = left.includes(entries.get(pipeline));
-				pass.setPipeline(handles[pipeline]);
+			gpu_set_pipeline(pipeline)
+			{
+				is_skipping_draws = skipped_entry_points.includes(vertex_entry_points.get(pipeline));
+				pass.setPipeline(gpu_objects[pipeline]);
 			},
-			gpu_set_bind_group: (slot, group) => pass.setBindGroup(slot, handles[group]),
-			gpu_set_vertex_buffer: (slot, buffer) => pass.setVertexBuffer(slot, handles[buffer]),
-			gpu_draw: (vertices, instances, firstVertex, firstInstance) => {
-				if (skipping) {
+			gpu_set_bind_group(slot, group)
+			{
+				pass.setBindGroup(slot, gpu_objects[group]);
+			},
+			gpu_set_vertex_buffer(slot, buffer)
+			{
+				pass.setVertexBuffer(slot, gpu_objects[buffer]);
+			},
+			gpu_draw(vertex_count, instance_count, first_vertex, first_instance)
+			{
+				if (is_skipping_draws)
+				{
 					return;
 				}
-				pass.draw(vertices, instances, firstVertex, firstInstance);
-				stats.draw((vertices * instances) / 3);
+				pass.draw(vertex_count, instance_count, first_vertex, first_instance);
+				stats.count_draw((vertex_count * instance_count) / k_vertices_per_triangle);
 			},
-			gpu_end_pass: () => pass.end(),
-			gpu_submit() {
-				stats.resolve(encoder);
+			gpu_end_pass()
+			{
+				pass.end();
+			},
+			gpu_submit()
+			{
+				stats.copy_timestamps(encoder);
 				device.queue.submit([encoder.finish()]);
 				encoder = null;
-				reading = stats.read();
+				latest_pass_times = stats.read_pass_times();
 			},
-			page_label(place, x, y, visible) {
-				labels[place].hidden = !visible || x < 0 || x > 1;
-				// Stay above the tower, but keep the whole label on screen.
-				labels[place].style.translate = `clamp(8px, ${x * canvas.clientWidth}px - 50%, 100vw - 100% - 8px) calc(${y * canvas.clientHeight}px - 100%)`;
+			page_label: place_label,
+			page_open(place)
+			{
+				open_page(labels[place].href);
 			},
-			page_open: (place) => openPage(labels[place].href),
 		},
 	});
 	wasm = instance.exports;
 	wasm.__wasm_call_ctors?.();
 
-	const allocate = (bytes) => {
-		const at = wasm.blood_alloc(bytes, 16) >>> 0;
-		if (!at) {
+	const allocate = (byte_count) =>
+	{
+		const address = wasm.blood_alloc(byte_count, k_allocation_alignment) >>> 0;
+		if (!address)
+		{
 			throw new Error("Could not allocate the world.");
 		}
-		return at;
+		return address;
 	};
-	const city = await map;
+	const city = await pending_city;
 	const world = allocate(wasm.world_size());
-	const grid = [allocate(wasm.world_grid_len() * 4), wasm.world_grid_len()]; // A slice: address and length.
-	const cityAt = allocate(city.length);
-	new Uint8Array(wasm.memory.buffer).set(city, cityAt);
-	wasm.world_init(world, ...grid, cityAt, city.length / 2);
-	wasm.blood_free(cityAt, city.length);
+	const height_grid_length = wasm.world_grid_len();
+	const height_grid_slice = [allocate(height_grid_length * k_bytes_per_float), height_grid_length];
+	const city_address = allocate(city.length);
+	new Uint8Array(wasm.memory.buffer).set(city, city_address);
+	wasm.world_init(world, ...height_grid_slice, city_address, city.length / k_bytes_per_word);
+	wasm.blood_free(city_address, city.length);
 
-	const travel = (place) => (still.matches ? openPage(labels[place].href) : wasm.world_travel(world, ...grid, place));
-	const keys = listen(wasm, world, grid, travel);
+	const travel = (place) =>
+	{
+		if (reduced_motion.matches)
+		{
+			open_page(labels[place].href);
+			return;
+		}
+		wasm.world_travel(world, ...height_grid_slice, place);
+	};
+	const held_keys = listen_for_input(wasm, world, height_grid_slice, travel);
 
-	const limit = device.limits.maxTextureDimension2D;
-	/** Size the picture, at `scale` of full resolution. Draw straight after, because resizing clears it. */
-	const fit = (scale) => {
-		const full = Math.min(devicePixelRatio, 2);
-		const ratio = Math.max(full * scale, Math.min(full, 0.7)); // Coarser than this is hard to look at.
-		const width = Math.min(Math.round(canvas.clientWidth * ratio), limit);
-		const height = Math.min(Math.round(canvas.clientHeight * ratio), limit);
-		if (width !== canvas.width || height !== canvas.height) {
+	const max_canvas_size = device.limits.maxTextureDimension2D;
+	const resize_canvas = (resolution_scale) =>
+	{
+		const full_ratio = Math.min(devicePixelRatio, k_max_pixel_ratio);
+		const pixel_ratio = Math.max(full_ratio * resolution_scale, Math.min(full_ratio, k_min_pixel_ratio));
+		const width = Math.min(Math.round(canvas.clientWidth * pixel_ratio), max_canvas_size);
+		const height = Math.min(Math.round(canvas.clientHeight * pixel_ratio), max_canvas_size);
+		if (width !== canvas.width || height !== canvas.height)
+		{
 			canvas.width = width;
 			canvas.height = height;
 			wasm.world_resize(world, width, height);
@@ -134,450 +199,690 @@ async function start() {
 	};
 
 	document.body.classList.add("is-live");
-	// The rest of the city turns up tile by tile, nothing waits for it.
-	const settled = addRing(unzip, allocate, wasm, world).catch(console.error);
-	if (new URLSearchParams(location.search).has("flythru")) {
-		await settled;
-		await flyThru({
-			length: wasm.world_flythru_length(),
-			setUp(scale, without) {
-				fit(scale);
-				left = without;
+	const ring_loaded = load_ring_tile_by_tile(allocate, wasm, world).catch(console.error);
+	if (page_parameters.has("flythru"))
+	{
+		await ring_loaded;
+		await run_flythru_benchmark({
+			length_seconds: wasm.world_flythru_length(),
+			configure(resolution_scale, entry_points_to_skip)
+			{
+				resize_canvas(resolution_scale);
+				skipped_entry_points = entry_points_to_skip;
 			},
-			draw(seconds) {
+			draw_at(seconds)
+			{
 				wasm.world_flythru(world, seconds);
-				wasm.world_frame(world, ...grid, 0, 0, 0, 0, 0, 1);
-				return reading;
+				wasm.world_frame(world, ...height_grid_slice, 0, 0, 0, 0, 0, 1);
+				return latest_pass_times;
 			},
-			idle: () => device.queue.onSubmittedWorkDone(),
+			wait_until_idle()
+			{
+				return device.queue.onSubmittedWorkDone();
+			},
 			stats,
 		});
-		left = [];
+		skipped_entry_points = [];
 	}
 
-	let last = performance.now();
-	requestAnimationFrame(function draw(now) {
-		const held = (...codes) => Number(!popup.open && codes.some((code) => keys.has(code)));
-		const began = performance.now();
-		const elapsed = (now - last) / 1000;
-		fit(wasm.world_pace(world, elapsed));
+	const k_boost_speed = 4;
+	const axis_from_keys = (...key_codes) => Number(!popup.open && key_codes.some((key_code) => held_keys.has(key_code)));
+	let previous_time = performance.now();
+	requestAnimationFrame(function draw_frame(now)
+	{
+		const cpu_start_time = performance.now();
+		const delta_seconds = (now - previous_time) / k_milliseconds_per_second;
+		resize_canvas(wasm.world_pace(world, delta_seconds));
 		wasm.world_frame(
 			world,
-			...grid,
-			elapsed,
-			still.matches ? 0 : 1,
-			held("KeyW", "ArrowUp") - held("KeyS", "ArrowDown"),
-			held("KeyD", "ArrowRight") - held("KeyA", "ArrowLeft"),
-			held("KeyE", "Space") - held("KeyQ"),
-			held("ShiftLeft", "ShiftRight") ? 4 : 1,
+			...height_grid_slice,
+			delta_seconds,
+			reduced_motion.matches ? 0 : 1,
+			axis_from_keys("KeyW", "ArrowUp") - axis_from_keys("KeyS", "ArrowDown"),
+			axis_from_keys("KeyD", "ArrowRight") - axis_from_keys("KeyA", "ArrowLeft"),
+			axis_from_keys("KeyE", "Space") - axis_from_keys("KeyQ"),
+			axis_from_keys("ShiftLeft", "ShiftRight") ? k_boost_speed : 1,
 		);
-		stats.frame(now - last, performance.now() - began, wasm.memory.buffer.byteLength, sizes);
-		last = now;
-		requestAnimationFrame(draw);
+		stats.end_frame({
+			frame_milliseconds: now - previous_time,
+			cpu_milliseconds: performance.now() - cpu_start_time,
+			wasm_bytes: wasm.memory.buffer.byteLength,
+			sum_gpu_bytes: () => sum(allocated_bytes.values()),
+		});
+		previous_time = now;
+		requestAnimationFrame(draw_frame);
 	});
 }
 
-async function addRing(unzip, allocate, wasm, world) {
-	const ring = await unzip("/world/ring.bin.gz");
-	const at = allocate(ring.length);
-	new Uint8Array(wasm.memory.buffer).set(ring, at);
-	let next = 0;
-	do {
-		next = wasm.world_add_blocks(world, at, ring.length / 2, next);
+async function load_ring_tile_by_tile(allocate, wasm, world)
+{
+	const ring = await fetch_unzipped(k_ring_url);
+	const ring_address = allocate(ring.length);
+	new Uint8Array(wasm.memory.buffer).set(ring, ring_address);
+	let next_word = 0;
+	do
+	{
+		next_word = wasm.world_add_blocks(world, ring_address, ring.length / k_bytes_per_word, next_word);
 		await new Promise(requestAnimationFrame);
-	} while (next);
-	wasm.blood_free(at, ring.length);
+	}
+	while (next_word);
+	wasm.blood_free(ring_address, ring.length);
 }
 
-/**
- * The benchmark behind /?flythru. Every run draws the same frames, one straight after another:
- * waiting for the display would let the GPU slow its clock and blur the timings.
- * Then it flies again, faster, leaving something out each time to find what the scene pass spends.
- */
-async function flyThru({ length, setUp, draw, idle, stats }) {
-	const RATE = 60;
-	const PARTS = { city: "scene_vs", ring: "block_vs", trees: "tree_vs", cars: "car_vs" };
-	const TESTS = [
-		["all", 1, []],
-		["half size", 0.5, []],
-		...Object.entries(PARTS).map(([name, entry]) => [`no ${name}`, 1, [entry]]),
-		["only sky", 1, Object.values(PARTS)],
-		["all again", 1, []], // Slower than the first "all" means the device is getting hot.
-	];
-	const LEGS = ["lake", "shore", "river", "loop"];
-	const middle = (list, part = 0.5) => list.toSorted((a, b) => a - b)[Math.floor((list.length - 1) * part)];
-	/** Draw every `step`th frame. The first second only warms up. */
-	const fly = async (step) => {
-		const frames = [];
-		for (let i = -60; i <= length * RATE; i += step) {
-			const began = performance.now();
-			const reading = draw(Math.max(i, 0) / RATE);
-			const cpu = performance.now() - began;
-			const passes = await reading;
-			await idle();
-			if (i >= 0) {
-				// Without GPU timers, the wait for the frame has to do.
-				frames.push({ cpu, passes, gpu: passes?.total ?? performance.now() - began });
-			}
-		}
-		return frames;
-	};
-	stats.record(true);
-	setUp(1, []); // Always all of it, or runs could not be compared.
-	const size = `${canvas.width}x${canvas.height}`;
-	const frames = await fly(1);
-	const tests = {};
-	for (const [name, scale, without] of TESTS) {
-		stats.show(`flythru, now testing: ${name}`);
-		setUp(scale, without);
-		tests[name] = middle((await fly(6)).map((frame) => frame.passes?.scene ?? frame.gpu));
-	}
-	stats.record(false);
+function sum(values)
+{
+	return [...values].reduce((total, value) => total + value, 0);
+}
 
-	const gpu = frames.map((frame) => frame.gpu);
-	const names = [...new Set(frames.flatMap((frame) => Object.keys(frame.passes ?? {})))].filter((name) => name !== "total");
-	const result = {
-		size,
+function mean(values)
+{
+	return sum(values) / values.length;
+}
+
+function percentile(values, fraction)
+{
+	const sorted_values = values.toSorted((first, second) => first - second);
+	return sorted_values[Math.floor((sorted_values.length - 1) * fraction)];
+}
+
+function median(values)
+{
+	return percentile(values, 0.5);
+}
+
+const k_flythru_frames_per_second = 60;
+const k_flythru_warm_up_frames = 60;
+const k_flythru_test_frame_step = 6;
+const k_flythru_half_scale = 0.5;
+const k_flythru_leg_names = ["lake", "shore", "river", "loop"];
+const k_scene_part_entry_points = { city: "scene_vs", ring: "block_vs", trees: "tree_vs", cars: "car_vs" };
+const k_flythru_tests = [
+	{ name: "all", resolution_scale: 1, entry_points_to_skip: [] },
+	{ name: "half size", resolution_scale: k_flythru_half_scale, entry_points_to_skip: [] },
+	...Object.entries(k_scene_part_entry_points).map(([part_name, entry_point]) => ({ name: `no ${part_name}`, resolution_scale: 1, entry_points_to_skip: [entry_point] })),
+	{ name: "only sky", resolution_scale: 1, entry_points_to_skip: Object.values(k_scene_part_entry_points) },
+	{ name: "all again", resolution_scale: 1, entry_points_to_skip: [] },
+];
+
+async function draw_flythru({ length_seconds, draw_at, wait_until_idle }, frame_step)
+{
+	const frames = [];
+	const last_frame_index = length_seconds * k_flythru_frames_per_second;
+	for (let frame_index = -k_flythru_warm_up_frames; frame_index <= last_frame_index; frame_index += frame_step)
+	{
+		const start_time = performance.now();
+		const pending_pass_times = draw_at(Math.max(frame_index, 0) / k_flythru_frames_per_second);
+		const cpu = performance.now() - start_time;
+		const passes = await pending_pass_times;
+		await wait_until_idle();
+		const is_warmed_up = frame_index >= 0;
+		if (is_warmed_up)
+		{
+			const wall_clock_milliseconds = performance.now() - start_time;
+			frames.push({ cpu, passes, gpu: passes?.total ?? wall_clock_milliseconds });
+		}
+	}
+	return frames;
+}
+
+function summarize_flythru(canvas_size, frames, tests)
+{
+	const gpu_times = frames.map((frame) => frame.gpu);
+	const pass_names = [...new Set(frames.flatMap((frame) => Object.keys(frame.passes ?? {})))].filter((name) => name !== "total");
+	const frames_per_leg = gpu_times.length / k_flythru_leg_names.length;
+	const leg_median = (leg_index) => median(gpu_times.slice(leg_index * frames_per_leg, (leg_index + 1) * frames_per_leg));
+	const pass_median = (pass_name) => median(frames.flatMap((frame) => frame.passes?.[pass_name] ?? []));
+	return {
+		size: canvas_size,
 		frames: frames.length,
 		timer: frames[0].passes ? "gpu" : "wall clock",
-		mean: gpu.reduce((sum, value) => sum + value, 0) / gpu.length,
-		median: middle(gpu),
-		p95: middle(gpu, 0.95),
-		worst: Math.max(...gpu),
-		cpu: middle(frames.map((frame) => frame.cpu)),
-		legs: Object.fromEntries(LEGS.map((name, i) => [name, middle(gpu.slice((i * gpu.length) / LEGS.length, ((i + 1) * gpu.length) / LEGS.length))])),
-		// Of the frames that have the pass.
-		passes: Object.fromEntries(names.map((name) => [name, middle(frames.flatMap((frame) => frame.passes?.[name] ?? []))])),
+		mean: mean(gpu_times),
+		median: median(gpu_times),
+		p95: percentile(gpu_times, 0.95),
+		worst: Math.max(...gpu_times),
+		cpu: median(frames.map((frame) => frame.cpu)),
+		legs: Object.fromEntries(k_flythru_leg_names.map((leg_name, leg_index) => [leg_name, leg_median(leg_index)])),
+		passes: Object.fromEntries(pass_names.map((pass_name) => [pass_name, pass_median(pass_name)])),
 		redraws: frames.filter((frame) => frame.passes?.shadows).length,
 		tests,
 	};
-	console.log("flythru", JSON.stringify(result, (_, value) => (typeof value === "number" ? Math.round(value * 100) / 100 : value)));
-	const row = ([name, value]) => `${name.padEnd(10)}${value.toFixed(2)} ms`;
+}
+
+function format_flythru_report(result)
+{
+	const k_name_column_width = 10;
+	const format_row = ([name, milliseconds]) => `${name.padEnd(k_name_column_width)}${milliseconds.toFixed(2)} ms`;
 	const { mean, median, p95, worst, cpu } = result;
-	stats.show(
-		[
-			`flythru, ${result.frames} frames at ${result.size}`,
-			`timed by ${result.timer}`,
-			"",
-			...Object.entries({ mean, median, p95, worst, cpu }).map(row),
-			"",
-			...Object.entries(result.legs).map(row),
-			"",
-			...Object.entries(result.passes).map(row),
-			`shadows redrawn in ${result.redraws} frames`,
-			"",
-			"the scene pass, with parts left out",
-			...Object.entries(tests).map(row),
-		].join("\n"),
-	);
+	return [
+		`flythru, ${result.frames} frames at ${result.size}`,
+		`timed by ${result.timer}`,
+		"",
+		...Object.entries({ mean, median, p95, worst, cpu }).map(format_row),
+		"",
+		...Object.entries(result.legs).map(format_row),
+		"",
+		...Object.entries(result.passes).map(format_row),
+		`shadows redrawn in ${result.redraws} frames`,
+		"",
+		"the scene pass, with parts left out",
+		...Object.entries(result.tests).map(format_row),
+	].join("\n");
 }
 
-const megabytes = (bytes) => (bytes / 2 ** 20).toFixed(0);
-
-/** What a buffer or texture takes up, from its description. The driver may round up or compress. */
-function bytesOf({ size, format, sampleCount = 1 }) {
-	const pixel = { rgba16float: 8, depth32float: 4, rgba8unorm: 4, depth16unorm: 2 };
-	return Array.isArray(size) ? size.reduce((a, b) => a * b) * pixel[format] * sampleCount : size;
+function round_to_hundredths(value)
+{
+	return Math.round(value * 100) / 100;
 }
 
-/** The panel that ` shows and hides, and /?stats opens for phones. It measures nothing while hidden. */
-function createStats(device, timed) {
-	const panel = document.querySelector("#stats");
-	const passes = 8; // A frame has 3, or 4 when the nearby shadows move.
-	const queries = timed && device.createQuerySet({ type: "timestamp", count: passes * 2 });
-	const resolved = timed && device.createBuffer({ size: passes * 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
-	const readable = timed && device.createBuffer({ size: passes * 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-	let shown = false;
-	let recording = false;
-	let labels = [];
-	let used = 0;
-	let copied = 0;
-	let draws = 0;
-	let triangles = 0;
-	let frames = [];
-	let cpu = [];
-	let gpu = [];
-	let since = 0;
+async function run_flythru_benchmark(benchmark)
+{
+	const { configure, stats } = benchmark;
+	stats.set_recording(true);
+	configure(1, []);
+	const canvas_size = `${canvas.width}x${canvas.height}`;
+	const frames = await draw_flythru(benchmark, 1);
+	const tests = {};
+	for (const { name, resolution_scale, entry_points_to_skip } of k_flythru_tests)
+	{
+		stats.show_report(`flythru, now testing: ${name}`);
+		configure(resolution_scale, entry_points_to_skip);
+		const test_frames = await draw_flythru(benchmark, k_flythru_test_frame_step);
+		tests[name] = median(test_frames.map((frame) => frame.passes?.scene ?? frame.gpu));
+	}
+	stats.set_recording(false);
 
-	const toggle = () => {
-		shown = panel.togglePopover();
-		panel.textContent = "Measuring…";
-		[frames, cpu, gpu, since] = [[], [], [], performance.now()];
+	const result = summarize_flythru(canvas_size, frames, tests);
+	console.log("flythru", JSON.stringify(result, (_, value) => (typeof value === "number" ? round_to_hundredths(value) : value)));
+	stats.show_report(format_flythru_report(result));
+}
+
+const k_bytes_per_pixel = { rgba16float: 8, depth32float: 4, rgba8unorm: 4, depth16unorm: 2 };
+
+function resource_bytes({ size, format, sampleCount: sample_count = 1 })
+{
+	const is_buffer = !Array.isArray(size);
+	if (is_buffer)
+	{
+		return size;
+	}
+	const pixel_count = size.reduce((product, extent) => product * extent);
+	return pixel_count * k_bytes_per_pixel[format] * sample_count;
+}
+
+function format_megabytes(byte_count)
+{
+	return `${(byte_count / k_bytes_per_megabyte).toFixed(0)} MB`;
+}
+
+const k_max_timed_passes = 8;
+const k_timestamps_per_pass = 2;
+const k_bytes_per_timestamp = 8;
+const k_bytes_per_pass = k_timestamps_per_pass * k_bytes_per_timestamp;
+const k_nanoseconds_per_millisecond = 1e6;
+const k_stats_refresh_milliseconds = 500;
+
+function create_timestamp_storage(device)
+{
+	const storage_bytes = k_max_timed_passes * k_bytes_per_pass;
+	return {
+		query_set: device.createQuerySet({ type: "timestamp", count: k_max_timed_passes * k_timestamps_per_pass }),
+		resolve_buffer: device.createBuffer({ size: storage_bytes, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }),
+		readback_buffer: device.createBuffer({ size: storage_bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
 	};
-	addEventListener("keydown", (event) => {
-		if (event.code === "Backquote" && !event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey) {
-			toggle();
+}
+
+function milliseconds_between(start_timestamp, end_timestamp)
+{
+	return Number(end_timestamp - start_timestamp) / k_nanoseconds_per_millisecond;
+}
+
+function measure_passes_without_overlap(pass_names, timestamps)
+{
+	const pass_times = {};
+	let previous_end = 0n;
+	pass_names.forEach((pass_name, pass_index) =>
+	{
+		const pass_start = timestamps[pass_index * k_timestamps_per_pass];
+		const pass_end = timestamps[pass_index * k_timestamps_per_pass + 1];
+		const counted_start = pass_start > previous_end ? pass_start : previous_end;
+		pass_times[pass_name] = Math.max(milliseconds_between(counted_start, pass_end), 0);
+		previous_end = pass_end > previous_end ? pass_end : previous_end;
+	});
+	const first_start = timestamps.filter((_, timestamp_index) => timestamp_index % k_timestamps_per_pass === 0).sort()[0];
+	pass_times.total = milliseconds_between(first_start, previous_end);
+	return pass_times;
+}
+
+function create_stats(device, has_gpu_timer)
+{
+	const timestamp_storage = has_gpu_timer ? create_timestamp_storage(device) : null;
+	let is_live = false;
+	let is_recording = false;
+	let pass_names = [];
+	let timed_pass_count = 0;
+	let copied_pass_count = 0;
+	let draw_count = 0;
+	let triangle_count = 0;
+	let frame_samples = [];
+	let cpu_samples = [];
+	let gpu_samples = [];
+	let samples_start_time = 0;
+
+	const reset_samples = () =>
+	{
+		frame_samples = [];
+		cpu_samples = [];
+		gpu_samples = [];
+		samples_start_time = performance.now();
+	};
+	const toggle_panel = () =>
+	{
+		is_live = stats_panel.togglePopover();
+		stats_panel.textContent = "Measuring…";
+		reset_samples();
+	};
+	addEventListener("keydown", (event) =>
+	{
+		if (event.code === "Backquote" && !event.repeat && !event.metaKey && !event.ctrlKey && !event.altKey)
+		{
+			toggle_panel();
 		}
 	});
-	if (new URLSearchParams(location.search).has("stats")) {
-		toggle();
+	if (page_parameters.has("stats"))
+	{
+		toggle_panel();
 	}
 
-	const mean = (list) => list.reduce((sum, value) => sum + value, 0) / list.length;
+	const format_live_stats = (wasm_bytes, gpu_bytes) =>
+	{
+		const frame_milliseconds = mean(frame_samples);
+		const full_width = canvas.clientWidth * Math.min(devicePixelRatio, k_max_pixel_ratio);
+		const gpu_time = gpu_samples.length ? `${mean(gpu_samples).toFixed(1)} ms` : "not available";
+		return [
+			`${(k_milliseconds_per_second / frame_milliseconds).toFixed(0)} fps`,
+			`frame  ${frame_milliseconds.toFixed(1)} ms, worst ${Math.max(...frame_samples).toFixed(1)}`,
+			`cpu    ${mean(cpu_samples).toFixed(1)} ms`,
+			`gpu    ${gpu_time}`,
+			`draws  ${draw_count}`,
+			`tris   ${(triangle_count / k_million).toFixed(2)} M`,
+			`size   ${canvas.width} × ${canvas.height}, ${((100 * canvas.width) / full_width).toFixed(0)}%`,
+			`memory ${format_megabytes(wasm_bytes + gpu_bytes)}`,
+			`  gpu  ${format_megabytes(gpu_bytes)}`,
+			`  wasm ${format_megabytes(wasm_bytes)}`,
+		].join("\n");
+	};
+
 	return {
-		record(on) {
-			recording = on;
+		set_recording(should_record)
+		{
+			is_recording = should_record;
 		},
-		/** Hold a finished report on the panel until ` hides it. */
-		show(report) {
-			shown = false;
-			panel.showPopover();
-			panel.textContent = report;
+		show_report(report)
+		{
+			is_live = false;
+			stats_panel.showPopover();
+			stats_panel.textContent = report;
 		},
-		pass(label) {
-			if (!timed || !(shown || recording) || used === passes) {
+		pass_timestamps(label)
+		{
+			const is_measuring = is_live || is_recording;
+			if (!has_gpu_timer || !is_measuring || timed_pass_count === k_max_timed_passes)
+			{
 				return {};
 			}
-			labels[used] = label;
-			const at = used++ * 2;
-			return { timestampWrites: { querySet: queries, beginningOfPassWriteIndex: at, endOfPassWriteIndex: at + 1 } };
+			pass_names[timed_pass_count] = label;
+			const first_query = timed_pass_count * k_timestamps_per_pass;
+			timed_pass_count++;
+			return { timestampWrites: { querySet: timestamp_storage.query_set, beginningOfPassWriteIndex: first_query, endOfPassWriteIndex: first_query + 1 } };
 		},
-		draw(count) {
-			draws++;
-			triangles += count;
+		count_draw(drawn_triangle_count)
+		{
+			draw_count++;
+			triangle_count += drawn_triangle_count;
 		},
-		resolve(encoder) {
-			// Skip frames while the last reading is still on its way back.
-			if (used && readable.mapState === "unmapped") {
-				encoder.resolveQuerySet(queries, 0, used * 2, resolved, 0);
-				encoder.copyBufferToBuffer(resolved, 0, readable, 0, used * 16);
-				copied = used;
+		copy_timestamps(encoder)
+		{
+			const is_readback_free = timestamp_storage?.readback_buffer.mapState === "unmapped";
+			if (timed_pass_count && is_readback_free)
+			{
+				encoder.resolveQuerySet(timestamp_storage.query_set, 0, timed_pass_count * k_timestamps_per_pass, timestamp_storage.resolve_buffer, 0);
+				encoder.copyBufferToBuffer(timestamp_storage.resolve_buffer, 0, timestamp_storage.readback_buffer, 0, timed_pass_count * k_bytes_per_pass);
+				copied_pass_count = timed_pass_count;
 			}
-			used = 0;
+			timed_pass_count = 0;
 		},
-		/** Answers the milliseconds of each pass, and of them all as `total`. */
-		async read() {
-			if (!copied) {
+		async read_pass_times()
+		{
+			if (!copied_pass_count)
+			{
 				return null;
 			}
-			const count = copied * 2;
-			const names = labels.slice(0, copied);
-			copied = 0;
-			await readable.mapAsync(GPUMapMode.READ);
-			const times = new BigUint64Array(readable.getMappedRange(0, count * 8)).slice();
-			readable.unmap();
-			const starts = times.filter((_, i) => i % 2 === 0).sort();
-			const ends = times.filter((_, i) => i % 2 === 1).sort();
-			// Passes overlap on some GPUs, so count each from when the one before it finished.
-			const spent = {};
-			let finished = 0n;
-			names.forEach((name, i) => {
-				const [start, end] = [times[i * 2], times[i * 2 + 1]];
-				spent[name] = Math.max(Number(end - (start > finished ? start : finished)) / 1e6, 0);
-				finished = end > finished ? end : finished;
-			});
-			spent.total = Number(ends.at(-1) - starts[0]) / 1e6;
-			gpu.push(spent.total);
-			return spent;
+			const copied_pass_names = pass_names.slice(0, copied_pass_count);
+			const copied_bytes = copied_pass_count * k_bytes_per_pass;
+			copied_pass_count = 0;
+			const { readback_buffer } = timestamp_storage;
+			await readback_buffer.mapAsync(GPUMapMode.READ);
+			const timestamps = new BigUint64Array(readback_buffer.getMappedRange(0, copied_bytes)).slice();
+			readback_buffer.unmap();
+			const pass_times = measure_passes_without_overlap(copied_pass_names, timestamps);
+			gpu_samples.push(pass_times.total);
+			return pass_times;
 		},
-		frame(elapsed, busy, memory, sizes) {
-			if (shown) {
-				frames.push(elapsed);
-				cpu.push(busy);
-				if (performance.now() - since > 500) {
-					const held = [...sizes.values()].reduce((sum, bytes) => sum + bytes, 0);
-					panel.textContent = [
-						`${(1000 / mean(frames)).toFixed(0)} fps`,
-						`frame  ${mean(frames).toFixed(1)} ms, worst ${Math.max(...frames).toFixed(1)}`,
-						`cpu    ${mean(cpu).toFixed(1)} ms`,
-						`gpu    ${gpu.length ? `${mean(gpu).toFixed(1)} ms` : "not available"}`,
-						`draws  ${draws}`,
-						`tris   ${(triangles / 1e6).toFixed(2)} M`,
-						`size   ${canvas.width} × ${canvas.height}, ${((100 * canvas.width) / canvas.clientWidth / Math.min(devicePixelRatio, 2)).toFixed(0)}%`,
-						`memory ${megabytes(memory + held)} MB`,
-						`  gpu  ${megabytes(held)} MB`,
-						`  wasm ${megabytes(memory)} MB`,
-					].join("\n");
-					[frames, cpu, gpu, since] = [[], [], [], performance.now()];
+		end_frame({ frame_milliseconds, cpu_milliseconds, wasm_bytes, sum_gpu_bytes })
+		{
+			if (is_live)
+			{
+				frame_samples.push(frame_milliseconds);
+				cpu_samples.push(cpu_milliseconds);
+				if (performance.now() - samples_start_time > k_stats_refresh_milliseconds)
+				{
+					stats_panel.textContent = format_live_stats(wasm_bytes, sum_gpu_bytes());
+					reset_samples();
 				}
 			}
-			draws = 0;
-			triangles = 0;
+			draw_count = 0;
+			triangle_count = 0;
 		},
 	};
 }
 
-/** Wire up pointer, label and keyboard input. Returns the set of held keys. */
-function listen(wasm, world, grid, travel) {
-	const at = (event) => [event.clientX / canvas.clientWidth, event.clientY / canvas.clientHeight];
+const k_primary_button = 0;
+const k_max_click_travel_pixels = 6;
+const k_wheel_line_pixels = 16;
+const k_wheel_meters_per_pixel = 0.7;
+const k_trackpad_pinch_meters_per_pixel = 5;
+const k_touch_pinch_meters_per_pixel = 3;
+
+function has_modifier_key(event)
+{
+	return event.metaKey || event.ctrlKey || event.altKey;
+}
+
+function on_plain_click(link, action)
+{
+	link.addEventListener("click", (event) =>
+	{
+		const wants_browser_default = has_modifier_key(event) || event.shiftKey;
+		if (wants_browser_default)
+		{
+			return;
+		}
+		event.preventDefault();
+		action();
+	});
+}
+
+function listen_for_look_and_pick(wasm, world, height_grid_slice, travel)
+{
+	const place_under_pointer = (event) => wasm.world_hover(world, ...height_grid_slice, event.clientX / canvas.clientWidth, event.clientY / canvas.clientHeight);
 	let drag = null;
 
-	canvas.addEventListener("pointerdown", (event) => {
-		if (!event.isPrimary || event.button !== 0) {
+	canvas.addEventListener("pointerdown", (event) =>
+	{
+		if (!event.isPrimary || event.button !== k_primary_button)
+		{
 			return;
 		}
-		drag = { x: event.clientX, y: event.clientY, moved: 0 };
+		drag = { x: event.clientX, y: event.clientY, traveled_pixels: 0 };
 		canvas.setPointerCapture(event.pointerId);
 	});
-	canvas.addEventListener("pointermove", (event) => {
-		if (!event.isPrimary) {
+	canvas.addEventListener("pointermove", (event) =>
+	{
+		if (!event.isPrimary)
+		{
 			return;
 		}
-		if (!drag) {
-			canvas.style.cursor = wasm.world_hover(world, ...grid, ...at(event)) < 0 ? "" : "pointer";
+		if (!drag)
+		{
+			canvas.style.cursor = place_under_pointer(event) === k_no_place ? "" : "pointer";
 			return;
 		}
-		const x = event.clientX - drag.x;
-		const y = event.clientY - drag.y;
-		drag = { x: event.clientX, y: event.clientY, moved: drag.moved + Math.hypot(x, y) };
-		const way = event.pointerType === "touch" ? -1 : 1; // A finger pulls the scene along, a mouse turns the camera.
-		wasm.world_look(world, (way * x) / canvas.clientWidth, (way * y) / canvas.clientHeight);
+		const delta_x = event.clientX - drag.x;
+		const delta_y = event.clientY - drag.y;
+		drag = { x: event.clientX, y: event.clientY, traveled_pixels: drag.traveled_pixels + Math.hypot(delta_x, delta_y) };
+		const look_direction = event.pointerType === "touch" ? -1 : 1;
+		wasm.world_look(world, (look_direction * delta_x) / canvas.clientWidth, (look_direction * delta_y) / canvas.clientHeight);
 	});
-	canvas.addEventListener("pointerup", (event) => {
-		if (drag && drag.moved < 6) {
-			const place = wasm.world_hover(world, ...grid, ...at(event));
-			if (place >= 0) {
+	canvas.addEventListener("pointerup", (event) =>
+	{
+		if (drag && drag.traveled_pixels < k_max_click_travel_pixels)
+		{
+			const place = place_under_pointer(event);
+			if (place !== k_no_place)
+			{
 				travel(place);
 			}
 		}
 		drag = null;
 	});
-	canvas.addEventListener("pointercancel", () => (drag = null));
-
-	// Scroll, or pinch on a trackpad or a touch screen, to fly forwards and back.
-	canvas.addEventListener(
-		"wheel",
-		(event) => {
-			event.preventDefault();
-			const pixels = event.deltaY * (event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : 1);
-			wasm.world_push(world, -pixels * (event.ctrlKey ? 5 : 0.7));
-		},
-		{ passive: false },
-	);
-	let spread = 0;
-	const fingers = (event) => {
-		const [a, b] = event.touches;
-		const now = b ? Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) : 0;
-		if (now && spread) {
-			drag = null;
-			wasm.world_push(world, (now - spread) * 3);
-		}
-		spread = now;
+	const cancel_drag = () =>
+	{
+		drag = null;
 	};
-	for (const type of ["touchstart", "touchmove", "touchend", "touchcancel"]) {
-		canvas.addEventListener(type, fingers, { passive: true });
+	canvas.addEventListener("pointercancel", cancel_drag);
+	return cancel_drag;
+}
+
+function listen_for_push(wasm, world, cancel_drag)
+{
+	canvas.addEventListener("wheel", (event) =>
+	{
+		event.preventDefault();
+		const is_trackpad_pinch = event.ctrlKey;
+		const wheel_pixels = event.deltaY * (event.deltaMode === WheelEvent.DOM_DELTA_LINE ? k_wheel_line_pixels : 1);
+		wasm.world_push(world, -wheel_pixels * (is_trackpad_pinch ? k_trackpad_pinch_meters_per_pixel : k_wheel_meters_per_pixel));
+	}, { passive: false });
+
+	let finger_spread = 0;
+	const push_by_pinch = (event) =>
+	{
+		const [first_touch, second_touch] = event.touches;
+		const new_spread = second_touch ? Math.hypot(first_touch.clientX - second_touch.clientX, first_touch.clientY - second_touch.clientY) : 0;
+		if (new_spread && finger_spread)
+		{
+			cancel_drag();
+			wasm.world_push(world, (new_spread - finger_spread) * k_touch_pinch_meters_per_pixel);
+		}
+		finger_spread = new_spread;
+	};
+	for (const event_type of ["touchstart", "touchmove", "touchend", "touchcancel"])
+	{
+		canvas.addEventListener(event_type, push_by_pinch, { passive: true });
 	}
+}
 
-	const onClick = (link, action) =>
-		link.addEventListener("click", (event) => {
-			// Leave "open in a new tab" to the browser.
-			if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
-				return;
-			}
-			event.preventDefault();
-			action();
-		});
-	labels.forEach((label, place) => onClick(label, () => travel(place)));
-
+function listen_to_links(wasm, world, travel)
+{
 	const highlight = (place) => wasm.world_highlight(world, place);
-	canvas.addEventListener("pointerleave", () => highlight(-1));
-	labels.forEach((label, place) => {
-		for (const link of [label, document.querySelector(`header nav a[href="${label.getAttribute("href")}"]`)]) {
+	canvas.addEventListener("pointerleave", () => highlight(k_no_place));
+	labels.forEach((label, place) =>
+	{
+		on_plain_click(label, () => travel(place));
+		const header_link = document.querySelector(`header nav a[href="${label.getAttribute("href")}"]`);
+		for (const link of [label, header_link])
+		{
 			link.addEventListener("pointerenter", () => highlight(place));
-			link.addEventListener("pointerleave", () => highlight(-1));
-			// Only for keyboards: closing the popup also puts focus back on the link.
-			link.addEventListener("focus", () => link.matches(":focus-visible") && highlight(place));
-			link.addEventListener("blur", () => highlight(-1));
+			link.addEventListener("pointerleave", () => highlight(k_no_place));
+			link.addEventListener("focus", () =>
+			{
+				const is_keyboard_focus = link.matches(":focus-visible");
+				if (is_keyboard_focus)
+				{
+					highlight(place);
+				}
+			});
+			link.addEventListener("blur", () => highlight(k_no_place));
 		}
 	});
-	for (const link of document.querySelectorAll('header nav a[href^="/"]')) {
-		onClick(link, () => openPage(link.href));
+	for (const link of document.querySelectorAll('header nav a[href^="/"]'))
+	{
+		on_plain_click(link, () => open_page(link.href));
 	}
+}
 
-	popup.addEventListener("click", (event) => {
-		// Only the backdrop and the button are outside the frame.
-		if (event.target === popup || event.target.closest("button")) {
+function listen_for_input(wasm, world, height_grid_slice, travel)
+{
+	const cancel_drag = listen_for_look_and_pick(wasm, world, height_grid_slice, travel);
+	listen_for_push(wasm, world, cancel_drag);
+	listen_to_links(wasm, world, travel);
+
+	const held_keys = new Set();
+	addEventListener("keydown", (event) =>
+	{
+		if (!has_modifier_key(event))
+		{
+			held_keys.add(event.code);
+		}
+	});
+	addEventListener("keyup", (event) => held_keys.delete(event.code));
+	addEventListener("blur", () => held_keys.clear());
+
+	popup.addEventListener("click", (event) =>
+	{
+		const is_backdrop = event.target === popup;
+		if (is_backdrop || event.target.closest("button"))
+		{
 			popup.close();
 		}
 	});
-	popup.addEventListener("close", () => {
+	popup.addEventListener("close", () =>
+	{
 		popup.querySelector("iframe").remove();
-		keys.clear();
-		if (history.state?.popup) {
+		held_keys.clear();
+		if (history.state?.popup)
+		{
 			history.back();
 		}
 	});
 	addEventListener("popstate", () => popup.close());
-
-	const keys = new Set();
-	addEventListener("keydown", (event) => {
-		if (!event.metaKey && !event.ctrlKey && !event.altKey) {
-			keys.add(event.code);
-		}
-	});
-	addEventListener("keyup", (event) => keys.delete(event.code));
-	addEventListener("blur", () => keys.clear());
-	return keys;
+	return held_keys;
 }
 
-// Kept as text: Markdeep can rebuild a page's <head> late, which would drop a link's load event.
-const pageStyle = fetch("/world/page.css").then((response) => (response.ok ? response.text() : "")).catch(() => "");
+async function fetch_page_style()
+{
+	try
+	{
+		const response = await fetch(k_page_style_url);
+		return response.ok ? response.text() : "";
+	}
+	catch
+	{
+		return "";
+	}
+}
 
-/** Show a page over the world. The browser's Back button closes it. */
-function openPage(href) {
-	if (popup.open) {
+const pending_page_style = fetch_page_style();
+
+function first_path_segment(pathname)
+{
+	return pathname.split("/")[1];
+}
+
+function mark_current_section(page_frame)
+{
+	const current_section = first_path_segment(page_frame.contentWindow.location.pathname);
+	for (const link of popup.querySelectorAll("nav a"))
+	{
+		link.toggleAttribute("aria-current", first_path_segment(link.pathname) === current_section);
+	}
+}
+
+function forward_page_keys(page_frame)
+{
+	page_frame.contentWindow.addEventListener("keydown", (event) =>
+	{
+		const is_stats_key = event.code === "Backquote" && !event.target.closest("input, textarea");
+		if (event.key === "Escape")
+		{
+			popup.close();
+		}
+		else if (is_stats_key)
+		{
+			dispatchEvent(new KeyboardEvent("keydown", event));
+		}
+	});
+}
+
+function redirect_page_links(page_frame)
+{
+	page_frame.contentDocument.addEventListener("click", (event) =>
+	{
+		const link = event.target.closest("a[href]");
+		if (!link)
+		{
+			return;
+		}
+		const is_world_link = link.origin === location.origin && ["/", "/index.html"].includes(link.pathname);
+		const is_external_link = link.protocol.startsWith("http") && link.origin !== location.origin;
+		if (is_world_link)
+		{
+			event.preventDefault();
+			popup.close();
+		}
+		else if (is_external_link)
+		{
+			link.target = "_blank";
+			link.rel = "noopener";
+		}
+	});
+}
+
+async function reveal_styled_page(page_frame)
+{
+	const page = page_frame.contentDocument;
+	const uses_site_theme = page.querySelector('link[href*="markdeep_theme"]');
+	if (uses_site_theme)
+	{
+		const style = document.createElement("style");
+		style.textContent = await pending_page_style;
+		page.head.append(style);
+	}
+	const is_still_current = page === page_frame.contentDocument;
+	if (is_still_current)
+	{
+		page_frame.classList.add("is-loaded");
+	}
+}
+
+function raise_stats_above_popup()
+{
+	if (stats_panel.matches(":popover-open"))
+	{
+		stats_panel.hidePopover();
+		stats_panel.showPopover();
+	}
+}
+
+function open_page(url)
+{
+	if (popup.open)
+	{
 		return;
 	}
-	// A new frame each time, because changing `src` would add a history entry.
-	const frame = document.createElement("iframe");
-	frame.title = "Page";
-	frame.name = "page-frame"; // The links in the popup's bar open here.
-	frame.addEventListener("load", async () => {
-		for (const link of popup.querySelectorAll("nav a")) {
-			// A blog post counts as part of the blog.
-			const here = frame.contentWindow.location.pathname.split("/")[1] === link.pathname.split("/")[1];
-			link.toggleAttribute("aria-current", here);
-		}
-		// Hide the next page until it is styled too.
-		frame.contentWindow.addEventListener("pagehide", () => frame.classList.remove("is-loaded"));
-		frame.contentWindow.addEventListener("keydown", (event) => {
-			if (event.key === "Escape") {
-				popup.close();
-			} else if (event.code === "Backquote" && !event.target.closest("input, textarea")) {
-				dispatchEvent(new KeyboardEvent("keydown", event)); // For the stats.
-			}
-		});
-		frame.contentDocument.addEventListener("click", (event) => {
-			const link = event.target.closest("a[href]");
-			if (!link) {
-				return;
-			}
-			if (link.origin === location.origin && ["/", "/index.html"].includes(link.pathname)) {
-				event.preventDefault(); // The world is already here, behind the popup.
-				popup.close();
-			} else if (link.protocol.startsWith("http") && link.origin !== location.origin) {
-				link.target = "_blank"; // Other sites refuse to load in a frame.
-				link.rel = "noopener";
-			}
-		});
-		const page = frame.contentDocument;
-		// The print version of the resume keeps its own look.
-		if (page.querySelector('link[href*="markdeep_theme"]')) {
-			const style = document.createElement("style");
-			style.textContent = await pageStyle;
-			page.head.append(style);
-		}
-		if (page === frame.contentDocument) {
-			frame.classList.add("is-loaded");
-		}
+	const page_frame = document.createElement("iframe");
+	page_frame.title = "Page";
+	page_frame.name = "page-frame";
+	page_frame.addEventListener("load", () =>
+	{
+		mark_current_section(page_frame);
+		page_frame.contentWindow.addEventListener("pagehide", () => page_frame.classList.remove("is-loaded"));
+		forward_page_keys(page_frame);
+		redirect_page_links(page_frame);
+		reveal_styled_page(page_frame);
 	});
-	frame.src = href;
-	popup.append(frame);
+	page_frame.src = url;
+	popup.append(page_frame);
 	history.pushState({ popup: true }, "");
 	popup.showModal();
-	// The newest thing in the browser's top layer is drawn last, so put the stats back over the popup.
-	const stats = document.querySelector("#stats");
-	if (stats.matches(":popover-open")) {
-		stats.hidePopover();
-		stats.showPopover();
-	}
+	raise_stats_above_popup();
 }
 
-function showFallback(reason) {
+function show_fallback(reason)
+{
 	console.error(reason);
 	document.body.classList.remove("is-live");
 	popup.close();
 	document.querySelector("#fallback").hidden = false;
 }
 
-start().catch(showFallback);
+start().catch(show_fallback);

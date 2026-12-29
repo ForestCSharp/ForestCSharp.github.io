@@ -1,359 +1,476 @@
 namespace world
 
-/// One flight from where you were to a landmark.
 @repr(C)
 @derive(Copy)
-pub struct Flight {
-    from: math.Vec3
-    yaw: f32
-    pitch: f32
-    /// Seconds in, and seconds in all. No flight when `length` is 0.
-    time: f32
-    length: f32
-    /// Height to cross the city at, or 0 to go straight.
-    cruise: f32
+pub struct Flight
+{
+    start_eye: math.Vec3
+    start_yaw: f32
+    start_pitch: f32
+    elapsed_seconds: f32
+    duration_seconds: f32
+    cruise_height: f32
     place: u32
 }
 
 @repr(C)
 @derive(Copy)
-pub struct World {
+pub struct World
+{
     eye: math.Vec3
     yaw: f32
     pitch: f32
     velocity: math.Vec3
-    time: f32
-    aspect: f32
-    /// Pixels from top to bottom.
-    height: f32
-    /// 0 to 1 for each landmark, easing towards 1 while the pointer is on it.
-    glow: [f32; 3]
-    hovered: i32
-    /// 1 once the city's shadow map is drawn.
-    shadowed: u32
-    /// The middle of the nearby shadow map.
-    near: math.Vec2
+    time_seconds: f32
+    aspect_ratio: f32
+    viewport_height_pixels: f32
+    landmark_glow: [f32; 3]
+    hovered_place: i32
+    has_shadows: u32
+    near_shadow_center: math.Vec2
     flight: Flight
     pace: Pace
     tiles: [Tile; 286]
-    blocks: [Blocks; 200]
+    block_tiles: [BlockTile; 200]
     gpu: Resources
 }
 
 @derive(Copy)
-struct Camera {
+struct Camera
+{
     right: math.Vec3
     up: math.Vec3
     forward: math.Vec3
-    tan_x: f32
-    tan_y: f32
+    tan_half_width: f32
+    tan_half_height: f32
 }
 
-/// Out over the lake, level with the towers' shoulders and facing the Loop.
-const START: math.Vec3 = math.Vec3 { x: 2900.0, y: 215.0, z: 420.0 }
-const START_YAW: f32 = -1.295
-const START_PITCH: f32 = 0.012
-
-/// The sun a little after sunrise: 115 degrees from north and 17 degrees up.
-const SUN: math.Vec3 = math.Vec3 { x: 0.867, y: 0.292, z: 0.404 }
-
-/// Half the width of the nearby shadow map.
-const NEAR_REACH: f32 = 700.0
-
-const LOWEST: f32 = 8.0
-const HIGHEST: f32 = 1200.0
-/// Room to keep above a roof.
-const MARGIN: f32 = 4.0
-
-fn World.camera(w: World) -> Camera {
-    let cy = std.f32.cos(w.yaw)
-    let sy = std.f32.sin(w.yaw)
-    let cp = std.f32.cos(w.pitch)
-    let sp = std.f32.sin(w.pitch)
-    let forward = v3(sy * cp, sp, -cy * cp)
-    let right = v3(cy, 0.0, sy)
-    // Widen a portrait view until all three landmarks fit across it.
-    let tan_y = std.f32.max(0.36, 0.49f32 / w.aspect)
-    Camera { right, up: right.cross(forward), forward, tan_x: tan_y * w.aspect, tan_y }
+@derive(Copy)
+struct StaleShadows
+{
+    is_far_stale: bool
+    is_near_stale: bool
 }
 
-/// Where a point lands on the canvas, as fractions from its top left. `.None` behind the camera.
-fn World.project(w: World, p: math.Vec3) -> Option<math.Vec2> {
-    let c = w.camera()
-    let d = p.sub(w.eye)
-    let depth = d.dot(c.forward)
-    if depth < 1.0 { return .None }
+const k_start_eye: math.Vec3 = math.Vec3 { x: 2900.0, y: 215.0, z: 420.0 }
+const k_start_yaw: f32 = -1.295
+const k_start_pitch: f32 = 0.012
+const k_start_aspect_ratio: f32 = 1.6
+const k_start_viewport_height_pixels: f32 = 900.0
+
+const k_sun_dir: math.Vec3 = math.Vec3 { x: 0.867, y: 0.292, z: 0.404 }
+
+const k_min_tan_half_height: f32 = 0.36
+const k_min_tan_half_width: f32 = 0.49
+const k_camera_near_plane_meters: f32 = 1.0
+
+const k_flight_min_corner: math.Vec3 = math.Vec3 { x: -3300.0, y: 8.0, z: -4300.0 }
+const k_flight_max_corner: math.Vec3 = math.Vec3 { x: 4500.0, y: 1200.0, z: 4000.0 }
+const k_roof_clearance_meters: f32 = 4.0
+const k_max_hop_meters: f32 = 5.0
+
+fn World.camera(world: World) -> Camera
+{
+    let yaw_cos = std.f32.cos(world.yaw)
+    let yaw_sin = std.f32.sin(world.yaw)
+    let pitch_cos = std.f32.cos(world.pitch)
+    let pitch_sin = std.f32.sin(world.pitch)
+    let forward = vec3(yaw_sin * pitch_cos, pitch_sin, -yaw_cos * pitch_cos)
+    let right = vec3(yaw_cos, 0.0, yaw_sin)
+    let tan_half_height = std.f32.max(k_min_tan_half_height, k_min_tan_half_width / world.aspect_ratio)
+    Camera { right, up: right.cross(forward), forward, tan_half_width: tan_half_height * world.aspect_ratio, tan_half_height }
+}
+
+fn World.project(world: World, position: math.Vec3) -> Option<math.Vec2>
+{
+    let camera = world.camera()
+    let eye_to_position = position.sub(world.eye)
+    let depth = eye_to_position.dot(camera.forward)
+    if depth < k_camera_near_plane_meters
+    {
+        return .None
+    }
     .Some(math.Vec2.new(
-        0.5f32 + 0.5 * d.dot(c.right) / (depth * c.tan_x),
-        0.5f32 - 0.5 * d.dot(c.up) / (depth * c.tan_y),
+        0.5f32 + 0.5 * eye_to_position.dot(camera.right) / (depth * camera.tan_half_width),
+        0.5f32 - 0.5 * eye_to_position.dot(camera.up) / (depth * camera.tan_half_height),
     ))
 }
 
-fn label_point(p: Place) -> math.Vec3 { v3(p.x, STREET_LEVEL + p.label_y, p.z) }
-
-/// The landmark under a point of the canvas, or -1. Nearer buildings hide it.
-fn World.pick(w: World, grid: [f32], x: f32, y: f32) -> i32 {
-    let c = w.camera()
-    let dir = c.forward
-        .add(c.right.scale((x * 2.0 - 1.0) * c.tan_x))
-        .add(c.up.scale((1.0f32 - y * 2.0) * c.tan_y))
-        .normalize_or_zero()
-    let flat = std.f32.max(dir.x * dir.x + dir.z * dir.z, 0.000001)
-    let best: i32 = -1
-    let nearest = std.f32.MAX
-    for i in 0..3u64 {
-        let p = PLACES[i]
-        let along = ((p.x - w.eye.x) * dir.x + (p.z - w.eye.z) * dir.z) / flat
-        if along <= 0.0 || along >= nearest { continue }
-        let hit = w.eye.add(dir.scale(along))
-        let off = math.Vec2.new(hit.x - p.x, hit.z - p.z).length()
-        if off > p.radius || hit.y < 0.0 || hit.y > p.height + 30.0 { continue }
-        if w.hidden(grid, dir, along - p.radius * 1.5) { continue }
-        nearest = along
-        best = i.to_i32()
-    }
-    best
+fn label_point(place: Place) -> math.Vec3
+{
+    vec3(place.x, k_street_level_meters + place.label_height, place.z)
 }
 
-/// Whether a building stands within `reach` of the camera along `dir`.
-fn World.hidden(w: World, grid: [f32], dir: math.Vec3, reach: f32) -> bool {
-    let t: f32 = CELL
-    while t < reach {
-        let p = w.eye.add(dir.scale(t))
-        if height_at(grid, p.x, p.z) > p.y { return true }
-        t += CELL * 0.75
+const k_no_place: i32 = -1
+const k_min_flat_length_squared: f32 = 0.000001
+const k_pick_height_margin_meters: f32 = 30.0
+const k_pick_occlusion_radius_scale: f32 = 1.5
+const k_occlusion_step_cells: f32 = 0.75
+
+fn World.pick(world: World, height_grid: [f32], x_fraction: f32, y_fraction: f32) -> i32
+{
+    let camera = world.camera()
+    let ray_dir = camera.forward
+        .add(camera.right.scale((x_fraction * 2.0 - 1.0) * camera.tan_half_width))
+        .add(camera.up.scale((1.0f32 - y_fraction * 2.0) * camera.tan_half_height))
+        .normalize_or_zero()
+    let flat_length_squared = std.f32.max(ray_dir.x * ray_dir.x + ray_dir.z * ray_dir.z, k_min_flat_length_squared)
+    let picked_place = k_no_place
+    let nearest_distance = std.f32.MAX
+    for place_index in 0..k_place_count
+    {
+        let place = k_places[place_index]
+        let ray_distance = ((place.x - world.eye.x) * ray_dir.x + (place.z - world.eye.z) * ray_dir.z) / flat_length_squared
+        if ray_distance <= 0.0 || ray_distance >= nearest_distance
+        {
+            continue
+        }
+        let closest_point = world.eye.add(ray_dir.scale(ray_distance))
+        let miss_distance = math.Vec2.new(closest_point.x - place.x, closest_point.z - place.z).length()
+        if miss_distance > place.pick_radius || closest_point.y < 0.0 || closest_point.y > place.height + k_pick_height_margin_meters
+        {
+            continue
+        }
+        if world.is_ray_blocked(height_grid, ray_dir, ray_distance - place.pick_radius * k_pick_occlusion_radius_scale)
+        {
+            continue
+        }
+        nearest_distance = ray_distance
+        picked_place = place_index.to_i32()
+    }
+    picked_place
+}
+
+fn World.is_ray_blocked(world: World, height_grid: [f32], ray_dir: math.Vec3, max_distance: f32) -> bool
+{
+    let ray_distance = k_grid_cell_meters
+    while ray_distance < max_distance
+    {
+        let position = world.eye.add(ray_dir.scale(ray_distance))
+        if height_at(height_grid, position.x, position.z) > position.y
+        {
+            return true
+        }
+        ray_distance += k_grid_cell_meters * k_occlusion_step_cells
     }
     false
 }
 
-/// Whether the camera may be here: on the map, and not in a building.
-fn is_clear(grid: [f32], p: math.Vec3) -> bool {
-    p.x > -3300.0 && p.x < 4500.0 && p.z > -4300.0 && p.z < 4000.0 && p.y >= LOWEST && p.y <= HIGHEST
-        && p.y > height_near(grid, p.x, p.z) + MARGIN
+fn is_clear(height_grid: [f32], position: math.Vec3) -> bool
+{
+    position.x > k_flight_min_corner.x && position.x < k_flight_max_corner.x
+        && position.z > k_flight_min_corner.z && position.z < k_flight_max_corner.z
+        && position.y >= k_flight_min_corner.y && position.y <= k_flight_max_corner.y
+        && position.y > tallest_nearby(height_grid, position.x, position.z) + k_roof_clearance_meters
 }
 
-/// Move by `step`, sliding along walls and over roofs.
-fn slide(grid: [f32], from: math.Vec3, step: math.Vec3) -> math.Vec3 {
-    let p = from
-    // Short hops, so speed never carries the camera through a wall.
-    let hops = (step.length() / 5.0).to_u64() + 1
-    let hop = step.scale(1.0f32 / hops.to_f32())
-    for _ in 0..hops {
-        let whole = p.add(hop)
-        if is_clear(grid, whole) {
-            p = whole
+fn slide_along_buildings(height_grid: [f32], start: math.Vec3, movement: math.Vec3) -> math.Vec3
+{
+    let position = start
+    let hop_count = (movement.length() / k_max_hop_meters).to_u64() + 1
+    let hop = movement.scale(1.0f32 / hop_count.to_f32())
+    for _ in 0..hop_count
+    {
+        let full_hop_position = position.add(hop)
+        if is_clear(height_grid, full_hop_position)
+        {
+            position = full_hop_position
             continue
         }
-        for part in [v3(hop.x, 0.0, 0.0), v3(0.0, 0.0, hop.z), v3(0.0, hop.y, 0.0)] {
-            if is_clear(grid, p.add(part)) { p = p.add(part) }
+        for axis_hop in [vec3(hop.x, 0.0, 0.0), vec3(0.0, 0.0, hop.z), vec3(0.0, hop.y, 0.0)]
+        {
+            if is_clear(height_grid, position.add(axis_hop))
+            {
+                position = position.add(axis_hop)
+            }
         }
     }
-    p
+    position
 }
 
-/// The camera in front of a landmark: position, yaw and pitch.
-fn arrival(place: Place) -> (math.Vec3, f32, f32) {
-    let eye = v3(place.x, STREET_LEVEL, place.z).add(place.stop)
-    let flat = std.f32.sqrt(place.stop.x * place.stop.x + place.stop.z * place.stop.z)
-    (eye, std.f32.atan2(-place.stop.x, place.stop.z), std.f32.atan2(place.look_y - place.stop.y, flat))
+fn arrival_pose(place: Place) -> (math.Vec3, f32, f32)
+{
+    let eye = vec3(place.x, k_street_level_meters, place.z).add(place.camera_offset)
+    let flat_distance = std.f32.sqrt(place.camera_offset.x * place.camera_offset.x + place.camera_offset.z * place.camera_offset.z)
+    let yaw = std.f32.atan2(-place.camera_offset.x, place.camera_offset.z)
+    let pitch = std.f32.atan2(place.camera_target_height - place.camera_offset.y, flat_distance)
+    (eye, yaw, pitch)
 }
 
-fn World.fly(mut w: World, grid: [f32], place: u32) {
-    let (to, _, _) = arrival(PLACES[place.to_u64()])
-    let far = to.sub(w.eye).length()
-    let steps = (far / CELL).to_u64() + 1
-    let cruise: f32 = 0.0
-    let tallest: f32 = 0.0
-    for i in 0..=steps {
-        let p = w.eye.lerp(to, i.to_f32() / steps.to_f32())
-        let roof = height_near(grid, p.x, p.z) + MARGIN
-        tallest = std.f32.max(tallest, roof)
-        if p.y <= roof { cruise = 1.0 }
-    }
-    if cruise > 0.0 { cruise = std.f32.max(tallest + 25.0, std.f32.max(w.eye.y, to.y)) }
-    w.velocity = math.Vec3.ZERO
-    w.flight = Flight {
-        from: w.eye
-        yaw: w.yaw
-        pitch: w.pitch
-        time: 0.0
-        length: std.f32.clamp(1.1f32 + far * 0.0009, 1.2, 4.2) + (if cruise > 0.0 { 1.4f32 } else { 0.0f32 })
-        cruise
-        place
-    }
-}
+const k_cruise_clearance_meters: f32 = 25.0
+const k_flight_base_seconds: f32 = 1.1
+const k_flight_seconds_per_meter: f32 = 0.0009
+const k_flight_min_seconds: f32 = 1.2
+const k_flight_max_seconds: f32 = 4.2
+const k_flight_cruise_extra_seconds: f32 = 1.4
 
-/// Move along the flight. Answers the landmark on the frame it arrives.
-fn World.fly_on(mut w: World, dt: f32) -> Option<u32> {
-    let f = w.flight
-    let (to, yaw, pitch) = arrival(PLACES[f.place.to_u64()])
-    let t = std.f32.min((f.time + dt) / f.length, 1.0)
-    let s = std.f32.smoothstep(0.0, 1.0, t)
-    // Turn the short way round.
-    let turn = std.f32.rem_euclid(yaw - f.yaw + std.f32.PI, std.f32.TAU) - std.f32.PI
-    if f.cruise > 0.0 {
-        // Up, across, then down.
-        w.eye = f.from.lerp(to, std.f32.smoothstep(0.3, 0.7, t))
-        w.eye.y = if t < 0.5 {
-            std.f32.lerp(f.from.y, f.cruise, std.f32.smoothstep(0.0, 0.3, t))
-        } else {
-            std.f32.lerp(f.cruise, to.y, std.f32.smoothstep(0.7, 1.0, t))
+fn World.start_flight(mut world: World, height_grid: [f32], place: u32)
+{
+    let (end_eye, _, _) = arrival_pose(k_places[place.to_u64()])
+    let flight_distance = end_eye.sub(world.eye).length()
+    let sample_count = (flight_distance / k_grid_cell_meters).to_u64() + 1
+    let is_path_blocked = false
+    let tallest_roof: f32 = 0.0
+    for sample_index in 0..=sample_count
+    {
+        let position = world.eye.lerp(end_eye, sample_index.to_f32() / sample_count.to_f32())
+        let roof_height = tallest_nearby(height_grid, position.x, position.z) + k_roof_clearance_meters
+        tallest_roof = std.f32.max(tallest_roof, roof_height)
+        if position.y <= roof_height
+        {
+            is_path_blocked = true
         }
-    } else {
-        w.eye = f.from.lerp(to, s)
     }
-    w.yaw = f.yaw + turn * s
-    w.pitch = std.f32.lerp(f.pitch, pitch, s)
-    w.flight.time += dt
-    if t < 1.0 { return .None }
-    w.flight.length = 0.0
-    .Some(f.place)
+    let cruise_height: f32 = 0.0
+    let duration_seconds = std.f32.clamp(k_flight_base_seconds + flight_distance * k_flight_seconds_per_meter, k_flight_min_seconds, k_flight_max_seconds)
+    if is_path_blocked
+    {
+        cruise_height = std.f32.max(tallest_roof + k_cruise_clearance_meters, std.f32.max(world.eye.y, end_eye.y))
+        duration_seconds += k_flight_cruise_extra_seconds
+    }
+    world.velocity = math.Vec3.ZERO
+    world.flight = Flight { start_eye: world.eye, start_yaw: world.yaw, start_pitch: world.pitch, elapsed_seconds: 0.0, duration_seconds, cruise_height, place }
 }
 
-/// Fly freely. Forward follows the view, and higher is faster.
-fn World.move_by(mut w: World, grid: [f32], dt: f32, ahead: f32, aside: f32, rise: f32, boost: f32) {
-    let c = w.camera()
-    let wanted = c.forward.scale(ahead).add(c.right.scale(aside)).add(v3(0.0, rise, 0.0))
-    let speed = (45.0f32 + w.eye.y * 0.45) * boost / std.f32.max(wanted.length(), 1.0)
-    w.velocity = w.velocity.lerp(wanted.scale(speed), 1.0f32 - std.f32.exp(-dt * EASE))
-    w.eye = slide(grid, w.eye, w.velocity.scale(dt))
+const k_climb_end_fraction: f32 = 0.3
+const k_descent_start_fraction: f32 = 0.7
+
+fn World.continue_flight(mut world: World, delta_time: f32) -> Option<u32>
+{
+    let flight = world.flight
+    let (end_eye, end_yaw, end_pitch) = arrival_pose(k_places[flight.place.to_u64()])
+    let time_fraction = std.f32.min((flight.elapsed_seconds + delta_time) / flight.duration_seconds, 1.0)
+    let eased_fraction = std.f32.smoothstep(0.0, 1.0, time_fraction)
+    let shortest_turn = std.f32.rem_euclid(end_yaw - flight.start_yaw + std.f32.PI, std.f32.TAU) - std.f32.PI
+    if flight.cruise_height > 0.0
+    {
+        world.eye = flight.start_eye.lerp(end_eye, std.f32.smoothstep(k_climb_end_fraction, k_descent_start_fraction, time_fraction))
+        world.eye.y = if time_fraction < 0.5
+        {
+            std.f32.lerp(flight.start_eye.y, flight.cruise_height, std.f32.smoothstep(0.0, k_climb_end_fraction, time_fraction))
+        }
+        else
+        {
+            std.f32.lerp(flight.cruise_height, end_eye.y, std.f32.smoothstep(k_descent_start_fraction, 1.0, time_fraction))
+        }
+    }
+    else
+    {
+        world.eye = flight.start_eye.lerp(end_eye, eased_fraction)
+    }
+    world.yaw = flight.start_yaw + shortest_turn * eased_fraction
+    world.pitch = std.f32.lerp(flight.start_pitch, end_pitch, eased_fraction)
+    world.flight.elapsed_seconds += delta_time
+    if time_fraction < 1.0
+    {
+        return .None
+    }
+    world.flight.duration_seconds = 0.0
+    .Some(flight.place)
 }
 
-/// How quickly the camera reaches the speed asked for, and coasts to a stop.
-const EASE: f32 = 4.0
+fn World.is_in_flight(world: World) -> bool
+{
+    world.flight.duration_seconds > 0.0
+}
 
-fn push_mat(mut out: Vec<f32>, m: math.Mat4) {
-    for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] {
-        for f in [c.x, c.y, c.z, c.w] { out.push(f) }
+const k_fly_base_speed: f32 = 45.0
+const k_fly_speed_per_meter_height: f32 = 0.45
+const k_velocity_ease_per_second: f32 = 4.0
+
+fn World.fly_freely(mut world: World, height_grid: [f32], delta_time: f32, ahead: f32, aside: f32, rise: f32, boost: f32)
+{
+    let camera = world.camera()
+    let wanted_dir = camera.forward.scale(ahead).add(camera.right.scale(aside)).add(vec3(0.0, rise, 0.0))
+    let speed = (k_fly_base_speed + world.eye.y * k_fly_speed_per_meter_height) * boost / std.f32.max(wanted_dir.length(), 1.0)
+    world.velocity = world.velocity.lerp(wanted_dir.scale(speed), 1.0f32 - std.f32.exp(-delta_time * k_velocity_ease_per_second))
+    world.eye = slide_along_buildings(height_grid, world.eye, world.velocity.scale(delta_time))
+}
+
+fn push_matrix(mut frame_data: Vec<f32>, matrix: math.Mat4)
+{
+    for column in [matrix.x_axis, matrix.y_axis, matrix.z_axis, matrix.w_axis]
+    {
+        for value in [column.x, column.y, column.z, column.w]
+        {
+            frame_data.push(value)
+        }
     }
 }
 
-fn push4(mut out: Vec<f32>, v: math.Vec3, w: f32) {
-    for f in [v.x, v.y, v.z, w] { out.push(f) }
+fn push_vec4(mut frame_data: Vec<f32>, vector: math.Vec3, fourth_value: f32)
+{
+    for value in [vector.x, vector.y, vector.z, fourth_value]
+    {
+        frame_data.push(value)
+    }
 }
 
-/// Metres of wall across a pixel past which its rooms and reflections are too small to miss.
-const PLAIN_PIXEL: f32 = 0.8
+const k_plain_wall_pixel_meters: f32 = 0.8
 
-fn World.views(w: World) -> Views {
-    let c = w.camera()
-    let view = math.Mat4.look_to_rh(w.eye, c.forward, math.Vec3.Y)
-    // The sun is low, so the city is far wider than it is tall from there.
-    let middle = v3(-350.0, 120.0, -300.0)
-    let light = math.Mat4.look_at_rh(middle.add(SUN.scale(5000.0)), middle, math.Vec3.Y)
-    let close = v3(w.near.x, 60.0, w.near.y)
-    let close_light = math.Mat4.look_at_rh(close.add(SUN.scale(2000.0)), close, math.Vec3.Y)
+const k_far_light_center: math.Vec3 = math.Vec3 { x: -350.0, y: 120.0, z: -300.0 }
+const k_far_light_distance_meters: f32 = 5000.0
+const k_far_light_half_width_meters: f32 = 3200.0
+const k_far_light_half_height_meters: f32 = 1150.0
+const k_far_light_near_plane_meters: f32 = 1000.0
+const k_far_light_far_plane_meters: f32 = 9000.0
+
+const k_near_light_center_height_meters: f32 = 60.0
+const k_near_light_distance_meters: f32 = 2000.0
+const k_near_light_half_width_meters: f32 = 700.0
+const k_near_light_half_height_meters: f32 = 420.0
+const k_near_light_near_plane_meters: f32 = 100.0
+const k_near_light_far_plane_meters: f32 = 3900.0
+
+fn World.views(world: World) -> Views
+{
+    let camera = world.camera()
+    let camera_view = math.Mat4.look_to_rh(world.eye, camera.forward, math.Vec3.Y)
+    let camera_projection = math.Mat4.perspective_infinite_reverse_rh(2.0f32 * std.f32.atan(camera.tan_half_height), world.aspect_ratio, k_camera_near_plane_meters)
+    let far_light_view = math.Mat4.look_at_rh(k_far_light_center.add(k_sun_dir.scale(k_far_light_distance_meters)), k_far_light_center, math.Vec3.Y)
+    let far_light_projection = math.Mat4.orthographic_rh_zo(-k_far_light_half_width_meters, k_far_light_half_width_meters, -k_far_light_half_height_meters, k_far_light_half_height_meters, k_far_light_near_plane_meters, k_far_light_far_plane_meters)
+    let near_light_center = vec3(world.near_shadow_center.x, k_near_light_center_height_meters, world.near_shadow_center.y)
+    let near_light_view = math.Mat4.look_at_rh(near_light_center.add(k_sun_dir.scale(k_near_light_distance_meters)), near_light_center, math.Vec3.Y)
+    let near_light_projection = math.Mat4.orthographic_rh_zo(-k_near_light_half_width_meters, k_near_light_half_width_meters, -k_near_light_half_height_meters, k_near_light_half_height_meters, k_near_light_near_plane_meters, k_near_light_far_plane_meters)
     Views {
-        eye: w.eye
-        plain_from: PLAIN_PIXEL * w.height / (2.0f32 * c.tan_y)
-        camera: math.Mat4.perspective_infinite_reverse_rh(2.0f32 * std.f32.atan(c.tan_y), w.aspect, 1.0).mul(view)
-        far_light: math.Mat4.orthographic_rh_zo(-3200.0, 3200.0, -1150.0, 1150.0, 1000.0, 9000.0).mul(light)
-        near_light: math.Mat4.orthographic_rh_zo(-NEAR_REACH, NEAR_REACH, -420.0, 420.0, 100.0, 3900.0).mul(close_light)
+        eye: world.eye
+        plain_wall_distance: k_plain_wall_pixel_meters * world.viewport_height_pixels / (2.0f32 * camera.tan_half_height)
+        camera: camera_projection.mul(camera_view)
+        far_light: far_light_projection.mul(far_light_view)
+        near_light: near_light_projection.mul(near_light_view)
     }
 }
 
-/// `Frame` in shader.blood, float by float.
-fn World.frame_data(w: World, views: Views) -> Vec<f32> {
-    let c = w.camera()
-    let out: Vec<f32> = Vec.with_capacity(FRAME_FLOATS)
-    push_mat(mut out, views.camera)
-    push_mat(mut out, views.far_light)
-    push_mat(mut out, views.near_light)
-    push4(mut out, w.eye, w.time)
-    push4(mut out, c.right.scale(c.tan_x), views.plain_from)
-    push4(mut out, c.up.scale(c.tan_y), 0.0)
-    push4(mut out, c.forward, 0.0)
-    push4(mut out, SUN.normalize_or_zero(), 0.0)
-    push4(mut out, v3(w.glow[0], w.glow[1], w.glow[2]), 0.0)
-    out
+fn World.frame_data(world: World, views: Views) -> Vec<f32>
+{
+    let camera = world.camera()
+    let frame_data: Vec<f32> = Vec.with_capacity(k_frame_float_count)
+    push_matrix(mut frame_data, views.camera)
+    push_matrix(mut frame_data, views.far_light)
+    push_matrix(mut frame_data, views.near_light)
+    push_vec4(mut frame_data, world.eye, world.time_seconds)
+    push_vec4(mut frame_data, camera.right.scale(camera.tan_half_width), views.plain_wall_distance)
+    push_vec4(mut frame_data, camera.up.scale(camera.tan_half_height), 0.0)
+    push_vec4(mut frame_data, camera.forward, 0.0)
+    push_vec4(mut frame_data, k_sun_dir.normalize_or_zero(), 0.0)
+    push_vec4(mut frame_data, vec3(world.landmark_glow[0], world.landmark_glow[1], world.landmark_glow[2]), 0.0)
+    frame_data
 }
 
-fn start_view(gpu: Resources) -> World {
+const k_no_flight: Flight = Flight { start_eye: math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, start_yaw: 0.0, start_pitch: 0.0, elapsed_seconds: 0.0, duration_seconds: 0.0, cruise_height: 0.0, place: 0 }
+
+fn new_world(gpu: Resources) -> World
+{
     World {
-        eye: START
-        yaw: START_YAW
-        pitch: START_PITCH
+        eye: k_start_eye
+        yaw: k_start_yaw
+        pitch: k_start_pitch
         velocity: math.Vec3.ZERO
-        time: 0.0
-        aspect: 1.6
-        height: 900.0
-        glow: [0.0, 0.0, 0.0]
-        hovered: -1
-        shadowed: 0
-        near: math.Vec2.ZERO
-        flight: Flight { from: math.Vec3.ZERO, yaw: 0.0, pitch: 0.0, time: 0.0, length: 0.0, cruise: 0.0, place: 0 }
-        pace: NEW_PACE
-        tiles: [NO_TILE; 286]
-        blocks: [NO_BLOCKS; 200]
+        time_seconds: 0.0
+        aspect_ratio: k_start_aspect_ratio
+        viewport_height_pixels: k_start_viewport_height_pixels
+        landmark_glow: [0.0, 0.0, 0.0]
+        hovered_place: k_no_place
+        has_shadows: 0
+        near_shadow_center: math.Vec2.ZERO
+        flight: k_no_flight
+        pace: k_new_pace
+        tiles: [k_empty_tile; 286]
+        block_tiles: [k_empty_block_tile; 200]
         gpu
     }
 }
 
 @export("world_size")
-pub fn world_size() -> u32 { std.mem.size_of<World>().to_u32() }
+pub fn world_size() -> u32
+{
+    std.mem.size_of<World>().to_u32()
+}
 
-/// How many floats the height grid needs.
 @export("world_grid_len")
-pub fn world_grid_len() -> u32 { (GRID_WIDTH * GRID_DEPTH).to_u32() }
+pub fn world_grid_len() -> u32
+{
+    (k_grid_columns * k_grid_rows).to_u32()
+}
 
-/// Read city.bin, fill `w` and `grid`, which JavaScript allocated, and upload the city.
 @export("world_init")
-pub fn init(mut w: World, mut grid: [f32], city: [u16]) needs { Gpu } {
-    let (mesh, fine) = build_city(city, mut grid)
-    w = start_view(NO_GPU)
-    w.gpu = create_resources(mesh, fine, w.frame_data(w.views()), mut w.tiles)
+pub fn init(mut world: World, mut height_grid: [f32], city_words: [u16]) needs { Gpu }
+{
+    let (mesh, fine_mesh) = build_city(city_words, mut height_grid)
+    world = new_world(k_no_resources)
+    world.gpu = create_resources(mesh, fine_mesh, world.frame_data(world.views()), mut world.tiles)
 }
 
 @export("world_resize")
-pub fn resize(mut w: World, width: u32, height: u32) needs { Gpu } {
-    if width == 0 || height == 0 { return }
-    let old = w.gpu.targets
-    if old.color != 0 {
-        for id in [old.color_view, old.depth_view, old.light_view, old.small_view, old.bloom_view, old.shrink_group, old.bloom_group, old.present_group, old.color, old.depth, old.light, old.small, old.bloom] { Gpu.destroy(id) }
+pub fn resize(mut world: World, width: u32, height: u32) needs { Gpu }
+{
+    if width == 0 || height == 0
+    {
+        return
     }
-    w.gpu.targets = create_targets(w.gpu, width, height)
-    w.aspect = width.to_f32() / height.to_f32()
-    w.height = height.to_f32()
+    if world.gpu.targets.color != 0
+    {
+        destroy_targets(world.gpu.targets)
+    }
+    world.gpu.targets = create_targets(world.gpu, width, height)
+    world.aspect_ratio = width.to_f32() / height.to_f32()
+    world.viewport_height_pixels = height.to_f32()
 }
 
-/// Turn the way a drag goes, given in fractions of the canvas: drag right to look right.
+const k_max_pitch: f32 = 1.45
+
 @export("world_look")
-pub fn look(mut w: World, x: f32, y: f32) {
-    if w.flight.length > 0.0 { return }
-    let c = w.camera()
-    w.yaw += 2.0f32 * x * c.tan_x
-    w.pitch = std.f32.clamp(w.pitch - 2.0f32 * y * c.tan_y, -1.45, 1.45)
+pub fn look(mut world: World, x_fraction: f32, y_fraction: f32)
+{
+    if world.is_in_flight()
+    {
+        return
+    }
+    let camera = world.camera()
+    world.yaw += 2.0f32 * x_fraction * camera.tan_half_width
+    world.pitch = std.f32.clamp(world.pitch - 2.0f32 * y_fraction * camera.tan_half_height, -k_max_pitch, k_max_pitch)
 }
 
-/// Glide about `metres` forward, for a wheel or a pinch.
+const k_max_push_speed: f32 = 1600.0
+
 @export("world_push")
-pub fn push(mut w: World, metres: f32) {
-    if w.flight.length > 0.0 { return }
-    w.velocity = w.velocity.add(w.camera().forward.scale(metres * EASE))
-    let speed = w.velocity.length()
-    if speed > 1600.0 { w.velocity = w.velocity.scale(1600.0f32 / speed) }
+pub fn push(mut world: World, distance_meters: f32)
+{
+    if world.is_in_flight()
+    {
+        return
+    }
+    world.velocity = world.velocity.add(world.camera().forward.scale(distance_meters * k_velocity_ease_per_second))
+    let speed = world.velocity.length()
+    if speed > k_max_push_speed
+    {
+        world.velocity = world.velocity.scale(k_max_push_speed / speed)
+    }
 }
 
-/// Light up a landmark whose link is pointed at, or none for -1.
 @export("world_highlight")
-pub fn highlight(mut w: World, place: i32) { w.hovered = place }
+pub fn highlight(mut world: World, place: i32)
+{
+    world.hovered_place = place
+}
 
-/// Light up the landmark under the pointer. Answers it, or -1.
 @export("world_hover")
-pub fn hover(mut w: World, grid: [f32], x: f32, y: f32) -> i32 {
-    w.hovered = w.pick(grid, x, y)
-    w.hovered
+pub fn hover(mut world: World, height_grid: [f32], x_fraction: f32, y_fraction: f32) -> i32
+{
+    world.hovered_place = world.pick(height_grid, x_fraction, y_fraction)
+    world.hovered_place
 }
 
-/// Fly to a landmark and open its page on arrival.
 @export("world_travel")
-pub fn travel(mut w: World, grid: [f32], place: u32) {
-    if place < 3 { w.fly(grid, place) }
+pub fn travel(mut world: World, height_grid: [f32], place: u32)
+{
+    if place.to_u64() < k_place_count
+    {
+        world.start_flight(height_grid, place)
+    }
 }
 
-/// Where the flythru passes, and what it looks at, `FLYTHRU_STEP` seconds apart: in from the
-/// lake, low over the water, up the river between the towers, then out above the Loop.
-const FLYTHRU: [(math.Vec3, math.Vec3); 9] = [
+const k_flythru_path: [(math.Vec3, math.Vec3); 9] = [
     (math.Vec3 { x: 5400.0, y: 260.0, z: 620.0 }, math.Vec3 { x: 0.0, y: 190.0, z: -150.0 }),
     (math.Vec3 { x: 4100.0, y: 190.0, z: 470.0 }, math.Vec3 { x: 0.0, y: 180.0, z: -200.0 }),
     (math.Vec3 { x: 2900.0, y: 90.0, z: 120.0 }, math.Vec3 { x: 0.0, y: 170.0, z: -250.0 }),
@@ -364,68 +481,119 @@ const FLYTHRU: [(math.Vec3, math.Vec3); 9] = [
     (math.Vec3 { x: -120.0, y: 330.0, z: -300.0 }, math.Vec3 { x: -900.0, y: 260.0, z: 550.0 }),
     (math.Vec3 { x: -250.0, y: 480.0, z: -150.0 }, math.Vec3 { x: -904.0, y: 300.0, z: 681.0 }),
 ]
-const FLYTHRU_STEP: f32 = 2.5
+const k_flythru_seconds_per_point: f32 = 2.5
 
 @export("world_flythru_length")
-pub fn flythru_length() -> f32 { (FLYTHRU.len() - 1).to_f32() * FLYTHRU_STEP }
+pub fn flythru_length() -> f32
+{
+    (k_flythru_path.len() - 1).to_f32() * k_flythru_seconds_per_point
+}
 
-/// A smooth curve through `b` and `c`.
-fn curve(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, t: f32) -> math.Vec3 {
-    b.scale(2.0).add(c.sub(a).scale(t))
-        .add(a.scale(2.0).sub(b.scale(5.0)).add(c.scale(4.0)).sub(d).scale(t * t))
-        .add(b.scale(3.0).sub(a).sub(c.scale(3.0)).add(d).scale(t * t * t))
+fn catmull_rom(previous: math.Vec3, start: math.Vec3, end: math.Vec3, next: math.Vec3, fraction: f32) -> math.Vec3
+{
+    start.scale(2.0).add(end.sub(previous).scale(fraction))
+        .add(previous.scale(2.0).sub(start.scale(5.0)).add(end.scale(4.0)).sub(next).scale(fraction * fraction))
+        .add(start.scale(3.0).sub(previous).sub(end.scale(3.0)).add(next).scale(fraction * fraction * fraction))
         .scale(0.5)
 }
 
-/// Put the camera `seconds` into the flythru, the same on every run. Draw it with a `dt` of 0.
 @export("world_flythru")
-pub fn flythru(mut w: World, seconds: f32) {
-    let last = FLYTHRU.len() - 1
-    let at = std.f32.clamp(seconds / FLYTHRU_STEP, 0.0, last.to_f32())
-    let i = std.num.min(at.to_u64(), last - 1)
-    let t = at - i.to_f32()
-    let (a, a_look) = FLYTHRU[if i == 0 { 0 } else { i - 1 }]
-    let (b, b_look) = FLYTHRU[i]
-    let (c, c_look) = FLYTHRU[i + 1]
-    let (d, d_look) = FLYTHRU[std.num.min(i + 2, last)]
-    w.eye = curve(a, b, c, d, t)
-    let to = curve(a_look, b_look, c_look, d_look, t).sub(w.eye)
-    w.yaw = std.f32.atan2(to.x, -to.z)
-    w.pitch = std.f32.atan2(to.y, std.f32.sqrt(to.x * to.x + to.z * to.z))
-    w.velocity = math.Vec3.ZERO
-    w.flight.length = 0.0
-    w.time = seconds
+pub fn flythru(mut world: World, seconds: f32)
+{
+    let last_index = k_flythru_path.len() - 1
+    let path_position = std.f32.clamp(seconds / k_flythru_seconds_per_point, 0.0, last_index.to_f32())
+    let start_index = std.num.min(path_position.to_u64(), last_index - 1)
+    let previous_index = std.num.max(start_index, 1) - 1
+    let next_index = std.num.min(start_index + 2, last_index)
+    let fraction = path_position - start_index.to_f32()
+    let (previous_eye, previous_target) = k_flythru_path[previous_index]
+    let (start_eye, start_target) = k_flythru_path[start_index]
+    let (end_eye, end_target) = k_flythru_path[start_index + 1]
+    let (next_eye, next_target) = k_flythru_path[next_index]
+    world.eye = catmull_rom(previous_eye, start_eye, end_eye, next_eye, fraction)
+    let view_dir = catmull_rom(previous_target, start_target, end_target, next_target, fraction).sub(world.eye)
+    world.yaw = std.f32.atan2(view_dir.x, -view_dir.z)
+    world.pitch = std.f32.atan2(view_dir.y, std.f32.sqrt(view_dir.x * view_dir.x + view_dir.z * view_dir.z))
+    world.velocity = math.Vec3.ZERO
+    world.flight.duration_seconds = 0.0
+    world.time_seconds = seconds
 }
 
-/// Advance `dt` seconds and draw. `motion` is 0 to hold the water and clouds still.
-@export("world_frame")
-pub fn frame(mut w: World, grid: [f32], dt: f32, motion: f32, ahead: f32, aside: f32, rise: f32, boost: f32) needs { Gpu, Page } {
-    if w.gpu.targets.color == 0 { return }
-    let step = std.f32.clamp(dt, 0.0, 0.1)
-    w.time += step * motion
-    let arrived: Option<u32> = if w.flight.length > 0.0 {
-        w.fly_on(step)
-    } else {
-        w.move_by(grid, step, ahead, aside, rise, boost)
-        .None
+const k_max_delta_time_seconds: f32 = 0.1
+const k_glow_ease_per_second: f32 = 8.0
+const k_near_shadow_lead_fraction: f32 = 0.6
+const k_near_shadow_stride_meters: f32 = 150.0
+
+fn World.ease_landmark_glow(mut world: World, delta_time: f32)
+{
+    for place_index in 0..k_place_count
+    {
+        let is_destination = world.is_in_flight() && world.flight.place.to_u64() == place_index
+        let target_glow = if world.hovered_place == place_index.to_i32() || is_destination
+        {
+            1.0f32
+        }
+        else
+        {
+            0.0f32
+        }
+        world.landmark_glow[place_index] = std.f32.lerp(world.landmark_glow[place_index], target_glow, 1.0f32 - std.f32.exp(-delta_time * k_glow_ease_per_second))
     }
-    for i in 0..3u64 {
-        let on = w.hovered == i.to_i32() || (w.flight.length > 0.0 && w.flight.place.to_u64() == i)
-        w.glow[i] = std.f32.lerp(w.glow[i], if on { 1.0 } else { 0.0 }, 1.0f32 - std.f32.exp(-step * 8.0))
-    }
-    // Move the nearby shadows in strides, so they are seldom redrawn and never crawl.
-    let ahead_of = w.eye.add(w.camera().forward.scale(NEAR_REACH * 0.6))
-    let near = math.Vec2.new(std.f32.round(ahead_of.x / 150.0) * 150.0, std.f32.round(ahead_of.z / 150.0) * 150.0)
-    let moved = w.shadowed == 0 || near.x != w.near.x || near.y != w.near.y
-    w.near = near
-    let views = w.views()
-    render(w.gpu, w.frame_data(views), w.tiles, w.blocks, views, w.shadowed == 0, moved)
-    w.shadowed = 1
-    for i in 0..3u64 {
-        match w.project(label_point(PLACES[i])) {
-            .Some(at) => Page.label(i.to_u32(), at.x, at.y, 1)
-            .None => Page.label(i.to_u32(), 0.0, 0.0, 0)
+}
+
+fn round_to_shadow_stride(coordinate: f32) -> f32
+{
+    std.f32.round(coordinate / k_near_shadow_stride_meters) * k_near_shadow_stride_meters
+}
+
+fn World.move_near_shadow(mut world: World) -> StaleShadows
+{
+    let point_ahead = world.eye.add(world.camera().forward.scale(k_near_light_half_width_meters * k_near_shadow_lead_fraction))
+    let shadow_center = math.Vec2.new(round_to_shadow_stride(point_ahead.x), round_to_shadow_stride(point_ahead.z))
+    let has_moved = shadow_center.x != world.near_shadow_center.x || shadow_center.y != world.near_shadow_center.y
+    let is_first_frame = world.has_shadows == 0
+    world.near_shadow_center = shadow_center
+    world.has_shadows = 1
+    StaleShadows { is_far_stale: is_first_frame, is_near_stale: is_first_frame || has_moved }
+}
+
+fn World.place_labels(world: World) needs { Page }
+{
+    for place_index in 0..k_place_count
+    {
+        match world.project(label_point(k_places[place_index]))
+        {
+            .Some(screen_position) => Page.label(place_index.to_u32(), screen_position.x, screen_position.y, 1)
+            .None => Page.label(place_index.to_u32(), 0.0, 0.0, 0)
         }
     }
-    if arrived is .Some(place) { Page.open(place) }
+}
+
+@export("world_frame")
+pub fn frame(mut world: World, height_grid: [f32], delta_time: f32, motion: f32, ahead: f32, aside: f32, rise: f32, boost: f32) needs { Gpu, Page }
+{
+    if world.gpu.targets.color == 0
+    {
+        return
+    }
+    let clamped_delta_time = std.f32.clamp(delta_time, 0.0, k_max_delta_time_seconds)
+    world.time_seconds += clamped_delta_time * motion
+    let arrived_place: Option<u32> = .None
+    if world.is_in_flight()
+    {
+        arrived_place = world.continue_flight(clamped_delta_time)
+    }
+    else
+    {
+        world.fly_freely(height_grid, clamped_delta_time, ahead, aside, rise, boost)
+    }
+    world.ease_landmark_glow(clamped_delta_time)
+    let stale_shadows = world.move_near_shadow()
+    let views = world.views()
+    render(world.gpu, world.frame_data(views), world.tiles, world.block_tiles, views, stale_shadows)
+    world.place_labels()
+    if arrived_place is .Some(place)
+    {
+        Page.open(place)
+    }
 }

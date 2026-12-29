@@ -1,102 +1,148 @@
 namespace world
 
-const VERTEX_FLOATS: u64 = 6
+const k_vertex_float_count: u64 = 6
+const k_triangle_float_count: u64 = 18
+const k_bytes_per_float: u64 = 4
 
-// How the shader draws a surface. data/build_city.py writes the same numbers.
-const WATER: u32 = 0
-const GROUND: u32 = 1
-const PLAIN: u32 = 4
-const REGIS: u32 = 7
-const HANCOCK: u32 = 6
+const k_style_water: u32 = 0
+const k_style_ground: u32 = 1
+const k_style_plain: u32 = 4
+const k_style_hancock: u32 = 6
+const k_style_regis: u32 = 7
 
-/// Triangles of position, paint, metres along the wall and the height
-/// of its top, which place the windows and the cornice.
-/// The shader works out normals.
-struct Mesh {
-    data: Vec<f32>
-    /// Four floats a tree: x, z, size and a number in 0..1 of its own.
+const k_style_shift: u32 = 21
+const k_color_shift: u32 = 6
+const k_seed_mask: u32 = 63
+const k_color_channel_mask: u32 = 31
+
+const k_kind_wall: u64 = 0
+const k_kind_flat: u64 = 1
+const k_kind_lake: u64 = 2
+const k_kind_steel: u64 = 3
+const k_kind_count: u64 = 4
+
+const k_wall_max_normal_y: f32 = 0.5
+const k_beam_vertical_threshold: f32 = 0.9
+
+struct Mesh
+{
+    vertex_data: Vec<f32>
     trees: Vec<f32>
-    /// Four floats a car: x, z, heading and a number in 0..1 of its own.
     cars: Vec<f32>
 }
 
-/// Style, RGB555 colour and a 6-bit seed in one whole number, which an f32 holds exactly.
-fn paint(style: u32, color: u32, seed: u32) -> f32 {
-    ((style << 21) | (color << 6) | (seed & 63)).to_f32()
+fn pack_paint(style: u32, color: u32, seed: u32) -> f32
+{
+    ((style << k_style_shift) | (color << k_color_shift) | (seed & k_seed_mask)).to_f32()
 }
 
-/// Each kind of surface has its own pixel shader. In one shared by all, every street would pay
-/// for the lake's reflections: WebKit charges for code that is there, whether or not it runs.
-const WALLS: u64 = 0
-const FLAT_THINGS: u64 = 1
-const LAKE: u64 = 2
-const STEEL: u64 = 3
-const KINDS: u64 = 4
-
-/// The kind of a triangle whose first corner starts at `at`.
-fn kind_of(data: [f32], at: u64) -> u64 {
-    let look = data[at + 3].to_u32()
-    let style = look >> 21
-    if style == WATER { return if look & 63 == 0 { LAKE } else { STEEL } }
-    if style == GROUND || style == PLAIN { return FLAT_THINGS }
-    let a = v3(data[at], data[at + 1], data[at + 2])
-    let b = v3(data[at + 6], data[at + 7], data[at + 8])
-    let c = v3(data[at + 12], data[at + 13], data[at + 14])
-    if std.f32.abs(b.sub(a).cross(c.sub(a)).normalize_or_zero().y) < 0.5 { WALLS } else { FLAT_THINGS }
+fn vertex_position(vertex_data: [f32], first_float: u64) -> math.Vec3
+{
+    vec3(vertex_data[first_float], vertex_data[first_float + 1], vertex_data[first_float + 2])
 }
 
-fn rgb(hex: u32) -> u32 {
-    ((hex >> 19) & 31) << 10 | ((hex >> 11) & 31) << 5 | ((hex >> 3) & 31)
+fn triangle_kind(vertex_data: [f32], first_float: u64) -> u64
+{
+    let paint = vertex_data[first_float + 3].to_u32()
+    let style = paint >> k_style_shift
+    if style == k_style_water
+    {
+        if paint & k_seed_mask == 0
+        {
+            return k_kind_lake
+        }
+        return k_kind_steel
+    }
+    if style == k_style_ground || style == k_style_plain
+    {
+        return k_kind_flat
+    }
+    let vertex_0 = vertex_position(vertex_data, first_float)
+    let vertex_1 = vertex_position(vertex_data, first_float + k_vertex_float_count)
+    let vertex_2 = vertex_position(vertex_data, first_float + 2 * k_vertex_float_count)
+    let normal = vertex_1.sub(vertex_0).cross(vertex_2.sub(vertex_0)).normalize_or_zero()
+    if std.f32.abs(normal.y) < k_wall_max_normal_y
+    {
+        return k_kind_wall
+    }
+    k_kind_flat
 }
 
-fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
-
-fn Mesh.vertices(m: Mesh) -> u32 { (m.data.len() / VERTEX_FLOATS).to_u32() }
-
-fn Mesh.corner(mut m: Mesh, p: math.Vec3, paint: f32, along: f32, top: f32) {
-    m.data.push(p.x)
-    m.data.push(p.y)
-    m.data.push(p.z)
-    m.data.push(paint)
-    m.data.push(along)
-    m.data.push(top)
+fn rgb555(hex_color: u32) -> u32
+{
+    ((hex_color >> 19) & k_color_channel_mask) << 10 | ((hex_color >> 11) & k_color_channel_mask) << 5 | ((hex_color >> 3) & k_color_channel_mask)
 }
 
-fn Mesh.tri(mut m: Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, paint: f32) {
-    m.corner(a, paint, 0.0, 0.0)
-    m.corner(b, paint, 0.0, 0.0)
-    m.corner(c, paint, 0.0, 0.0)
+fn vec3(x: f32, y: f32, z: f32) -> math.Vec3
+{
+    math.Vec3.new(x, y, z)
 }
 
-/// A wall from `a` to `b` along the bottom and from `d` to `c` along the top.
-/// The windows start `from` metres along and end `to`.
-fn Mesh.wall(mut m: Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, paint: f32, from: f32, to: f32) {
-    let top = std.f32.max(c.y, d.y)
-    m.corner(a, paint, from, top)
-    m.corner(b, paint, to, top)
-    m.corner(c, paint, to, top)
-    m.corner(a, paint, from, top)
-    m.corner(c, paint, to, top)
-    m.corner(d, paint, from, top)
+fn Mesh.vertex_count(mesh: Mesh) -> u32
+{
+    (mesh.vertex_data.len() / k_vertex_float_count).to_u32()
 }
 
-fn Mesh.quad(mut m: Mesh, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, paint: f32) {
-    m.tri(a, b, c, paint)
-    m.tri(a, c, d, paint)
+fn Mesh.vertex(mut mesh: Mesh, position: math.Vec3, paint: f32, wall_distance: f32, wall_top: f32)
+{
+    mesh.vertex_data.push(position.x)
+    mesh.vertex_data.push(position.y)
+    mesh.vertex_data.push(position.z)
+    mesh.vertex_data.push(paint)
+    mesh.vertex_data.push(wall_distance)
+    mesh.vertex_data.push(wall_top)
 }
 
-/// An open cone or cylinder from `a` to `b`.
-fn Mesh.beam(mut m: Mesh, a: math.Vec3, b: math.Vec3, ra: f32, rb: f32, sides: u64, paint: f32) {
-    let axis = b.sub(a).normalize_or_zero()
-    let helper = if std.f32.abs(axis.y) > 0.9 { math.Vec3.X } else { math.Vec3.Y }
-    let u = helper.cross(axis).normalize_or_zero()
-    let v = axis.cross(u)
-    for i in 0..sides {
-        let step = std.f32.TAU / sides.to_f32()
-        let t0 = (i.to_f32() + 0.5) * step
-        let t1 = (i.to_f32() + 1.5) * step
-        let d0 = u.scale(std.f32.cos(t0)).add(v.scale(std.f32.sin(t0)))
-        let d1 = u.scale(std.f32.cos(t1)).add(v.scale(std.f32.sin(t1)))
-        m.quad(a.add(d0.scale(ra)), a.add(d1.scale(ra)), b.add(d1.scale(rb)), b.add(d0.scale(rb)), paint)
+fn Mesh.triangle(mut mesh: Mesh, vertex_0: math.Vec3, vertex_1: math.Vec3, vertex_2: math.Vec3, paint: f32)
+{
+    mesh.vertex(vertex_0, paint, 0.0, 0.0)
+    mesh.vertex(vertex_1, paint, 0.0, 0.0)
+    mesh.vertex(vertex_2, paint, 0.0, 0.0)
+}
+
+fn Mesh.wall(mut mesh: Mesh, bottom_start: math.Vec3, bottom_end: math.Vec3, top_end: math.Vec3, top_start: math.Vec3, paint: f32, start_distance: f32, end_distance: f32)
+{
+    let wall_top = std.f32.max(top_end.y, top_start.y)
+    mesh.vertex(bottom_start, paint, start_distance, wall_top)
+    mesh.vertex(bottom_end, paint, end_distance, wall_top)
+    mesh.vertex(top_end, paint, end_distance, wall_top)
+    mesh.vertex(bottom_start, paint, start_distance, wall_top)
+    mesh.vertex(top_end, paint, end_distance, wall_top)
+    mesh.vertex(top_start, paint, start_distance, wall_top)
+}
+
+fn Mesh.quad(mut mesh: Mesh, vertex_0: math.Vec3, vertex_1: math.Vec3, vertex_2: math.Vec3, vertex_3: math.Vec3, paint: f32)
+{
+    mesh.triangle(vertex_0, vertex_1, vertex_2, paint)
+    mesh.triangle(vertex_0, vertex_2, vertex_3, paint)
+}
+
+fn Mesh.beam(mut mesh: Mesh, start: math.Vec3, end: math.Vec3, start_radius: f32, end_radius: f32, side_count: u64, paint: f32)
+{
+    let axis = end.sub(start).normalize_or_zero()
+    let helper_axis = if std.f32.abs(axis.y) > k_beam_vertical_threshold
+    {
+        math.Vec3.X
+    }
+    else
+    {
+        math.Vec3.Y
+    }
+    let tangent = helper_axis.cross(axis).normalize_or_zero()
+    let bitangent = axis.cross(tangent)
+    for side_index in 0..side_count
+    {
+        let angle_step = std.f32.TAU / side_count.to_f32()
+        let angle_0 = (side_index.to_f32() + 0.5) * angle_step
+        let angle_1 = (side_index.to_f32() + 1.5) * angle_step
+        let outward_0 = tangent.scale(std.f32.cos(angle_0)).add(bitangent.scale(std.f32.sin(angle_0)))
+        let outward_1 = tangent.scale(std.f32.cos(angle_1)).add(bitangent.scale(std.f32.sin(angle_1)))
+        mesh.quad(
+            start.add(outward_0.scale(start_radius)),
+            start.add(outward_1.scale(start_radius)),
+            end.add(outward_1.scale(end_radius)),
+            end.add(outward_0.scale(end_radius)),
+            paint,
+        )
     }
 }

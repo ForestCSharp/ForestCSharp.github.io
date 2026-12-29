@@ -2,119 +2,164 @@
 # requires-python = ">=3.11"
 # dependencies = ["duckdb", "mapbox-earcut", "numpy", "shapely>=2"]
 # ///
-"""Build ../ring.bin.gz: the city around the detailed map, as plain blocks for blocks.blood.
-
-    uv run build_blocks.py [CACHE_DIR]
-
-Buildings: OpenStreetMap and others, through Overture Maps. Parks, water and streets: OpenStreetMap.
-The file is little-endian 16-bit words, tile by tile:
-    tile, vertices the tile expands to (low, high), shapes, then for each shape
-    n, top dm, colour, fan, n points, and unless the top is a fan: t, 3t indices
-A shape no higher than FLAT is ground and has no walls. A tile is TILE metres square, numbered
-from GRID. Points are in STEP metres from SPILL outside its corner, because buildings cross its
-edges. Every point after a tile's first is the difference from the one before.
-"""
-import collections, gzip, json, math, pathlib
+import collections
+import gzip
+import json
+import math
+import pathlib
 
 import duckdb
 import numpy as np
-import shapely
-from shapely.geometry import LineString, Polygon, box
+from shapely.geometry import LineString, Polygon
 
 import build_city as city
 
-# Keep in step with blocks.blood and the shader.
-GRID, TILE, ACROSS, SPILL, STEP, FLAT = -32000, 1000, 64, 500, 0.4, 40
-# Each a little over the last, and all over the ground of the detailed map's surroundings.
-LOTS, PARKS, STREETS = 31, 32, 33
+k_grid_min_meters = -32000
+k_tile_size_meters = 1000
+k_tiles_per_row = 64
+k_spill_meters = 500
+k_file_step_meters = 0.4
+k_max_tile_coordinate = 8000
 
-ring, inner = city.square(*city.RING), city.square(city.SOUTH, city.WEST, city.NORTH, city.EAST)
-tiles = collections.defaultdict(list)
+k_ground_max_decimeters = 40
+k_lot_top_decimeters, k_park_top_decimeters, k_street_top_decimeters = 31, 32, 33
+k_min_building_top_decimeters = k_ground_max_decimeters + 10
+k_lot_color = "#7f7c76"
+k_park_color = "#47542c"
+k_street_color = "#3f4043"
+
+k_road_widths_meters = {"motorway": 24, "trunk": 20, "primary": 17, "secondary": 15, "tertiary": 12}
+k_default_road_width_meters = 9
+k_min_building_area = 70
+k_building_simplify_meters = 1.5
+k_fan_max_hull_ratio = 1.001
+k_sort_strip_meters = 60
+
+Shape = collections.namedtuple("Shape", "polygon top_decimeters color")
 
 
-def tile_of(x, z):
-    return math.floor((z - GRID) / TILE) * ACROSS + math.floor((x - GRID) / TILE)
+def tile_number_at(x, z):
+    return math.floor((z - k_grid_min_meters) / k_tile_size_meters) * k_tiles_per_row + math.floor((x - k_grid_min_meters) / k_tile_size_meters)
 
 
-def lay(shape, top, color):
-    """Flat ground, cut along the edges of the tiles."""
-    for p in city.tiles(shape, TILE):
-        middle = p.representative_point()
-        tiles[tile_of(middle.x, middle.y)].append((p, top, city.unhex(color)))
+def lay_flat(tiles, shape, top_decimeters, hex_color):
+    for polygon in city.cut_into_tiles(shape, k_tile_size_meters):
+        middle = polygon.representative_point()
+        tiles[tile_number_at(middle.x, middle.y)].append(Shape(polygon, top_decimeters, city.parse_hex_color(hex_color)))
 
 
-def buildings():
+def overture_buildings():
     path = city.cache / "ring_buildings.json"
     if not path.exists():
-        south, west, north, east = city.RING
-        db = duckdb.connect()
-        db.execute("install httpfs; load httpfs; install spatial; load spatial; set s3_region='us-west-2'; set s3_url_style='path'")
-        db.execute(f"""copy (select height, num_floors, facade_color, facade_material, ST_AsGeoJSON(geometry) as shape from read_parquet(
-            's3://overturemaps-us-west-2/release/{city.OVERTURE}/theme=buildings/type=building/*', hive_partitioning=1)
-            where bbox.xmin > {west} and bbox.xmax < {east} and bbox.ymin > {south} and bbox.ymax < {north}
+        bounds = city.k_ring_bounds
+        database = duckdb.connect()
+        database.execute("install httpfs; load httpfs; install spatial; load spatial; set s3_region='us-west-2'; set s3_url_style='path'")
+        database.execute(f"""copy (select height, num_floors, facade_color, facade_material, ST_AsGeoJSON(geometry) as shape from read_parquet(
+            's3://overturemaps-us-west-2/release/{city.k_overture_release}/theme=buildings/type=building/*', hive_partitioning=1)
+            where bbox.xmin > {bounds.west} and bbox.xmax < {bounds.east} and bbox.ymin > {bounds.south} and bbox.ymax < {bounds.north}
             and coalesce(is_underground, false) = false) to '{path}.part' (format json)""")
         pathlib.Path(f"{path}.part").rename(path)
     for line in path.open():
         row = json.loads(line)
-        shape = json.loads(row["shape"]) if isinstance(row["shape"], str) else row["shape"]
-        for rings in [shape["coordinates"]] if shape["type"] == "Polygon" else shape["coordinates"]:
-            yield row, city.valid(Polygon(city.metres([{"lon": q[0], "lat": q[1]} for q in rings[0]])))
+        geometry = json.loads(row["shape"]) if isinstance(row["shape"], str) else row["shape"]
+        polygons = [geometry["coordinates"]] if geometry["type"] == "Polygon" else geometry["coordinates"]
+        for rings in polygons:
+            outline = city.to_meters([{"lon": longitude_latitude[0], "lat": longitude_latitude[1]} for longitude_latitude in rings[0]])
+            yield row, city.make_valid(Polygon(outline))
 
 
-dry, parks = city.beyond()
-land = dry.intersection(ring)
-lay(land, LOTS, "#7f7c76")
-lay(parks.intersection(land).simplify(3), PARKS, "#47542c")
+def lay_ground(tiles, ring, inner):
+    dry_land, parks = city.ground_and_parks_beyond_city()
+    ring_land = dry_land.intersection(ring)
+    lay_flat(tiles, ring_land, k_lot_top_decimeters, k_lot_color)
+    lay_flat(tiles, parks.intersection(ring_land).simplify(3), k_park_top_decimeters, k_park_color)
+    road_elements = city.overpass("ring_roads", 'way[highway~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|motorway_link|trunk_link)$"];', bounds=city.k_ring_bounds)
+    for element in road_elements:
+        tags = city.tags_of(element)
+        points = city.to_meters(element.get("geometry", []))
+        if len(points) < 2 or tags.get("tunnel", "no") != "no" or city.is_below_ground(tags):
+            continue
+        road_width = k_road_widths_meters.get(tags["highway"], k_default_road_width_meters)
+        line = LineString(points).simplify(2).intersection(ring).difference(inner)
+        for part in getattr(line, "geoms", [line]):
+            for segment_start, segment_end in zip(part.coords, part.coords[1:]):
+                lay_flat(tiles, LineString([segment_start, segment_end]).buffer(road_width / 2, cap_style="square"), k_street_top_decimeters, k_street_color)
 
-WIDTHS = {"motorway": 24, "trunk": 20, "primary": 17, "secondary": 15, "tertiary": 12}
-for e in city.overpass("ring_roads", 'way[highway~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|motorway_link|trunk_link)$"];', bounds=city.RING):
-    t = city.tags(e)
-    points = city.metres(e.get("geometry", []))
-    if len(points) < 2 or t.get("tunnel", "no") != "no" or t.get("layer", "").startswith("-"):
-        continue
-    line = LineString(points).simplify(2).intersection(ring).difference(inner)
-    for part in getattr(line, "geoms", [line]):
-        for a, b in zip(part.coords, part.coords[1:]):
-            lay(LineString([a, b]).buffer(WIDTHS.get(t["highway"], 9) / 2, cap_style="square"), STREETS, "#3f4043")
 
-guesses = count = 0
-for row, whole in buildings():
-    # Garages are too small to see from the detailed map.
-    if whole.area < 70 or whole.intersects(inner):
-        continue
-    floors, height = row["num_floors"] or 0, row["height"] or 0
-    if floors >= 8 and height < floors * 2.2:
-        height = 0  # Measured before it was built.
-    height = height or (floors * 3.9 + 2 if floors else 7.5)
-    guesses += not (row["height"] or floors)
-    known = {"building:colour": row["facade_color"] or "", "building:material": row["facade_material"] or ""}
-    seed = int(abs(whole.centroid.x) * 7 + abs(whole.centroid.y) * 13)
-    _, color = city.look(known, height, seed, whole.area)
-    for p in city.polygons(whole.simplify(1.5)):
-        tiles[tile_of(p.centroid.x, p.centroid.y)].append((p, max(round((height + 3) * 10), FLAT + 10), color))
-        count += 1
+def building_height(row):
+    floor_count, measured_height = row["num_floors"] or 0, row["height"] or 0
+    is_survey_older_than_building = floor_count >= city.k_stale_survey_min_floors and measured_height < floor_count * city.k_stale_survey_meters_per_floor
+    if measured_height and not is_survey_older_than_building:
+        return measured_height
+    if floor_count:
+        return floor_count * city.k_office_floor_meters + city.k_roof_extra_meters
+    return city.k_unknown_building_height_meters
 
-words, total = [], 0
-for at, shapes in sorted(tiles.items()):
-    x0, z0 = GRID + at % ACROSS * TILE - SPILL, GRID + at // ACROSS * TILE - SPILL
-    shapes.sort(key=lambda s: (s[1] if s[1] < FLAT else FLAT, s[0].centroid.x // 60, s[0].centroid.y))
-    body, corners, last = [], 0, (0, 0)
-    for p, top, color in shapes:
-        rings = city.rings_of(p.normalize()) if top < FLAT else city.rings_of(Polygon(p.normalize().exterior))
-        points = [q for r in rings for q in r]
-        fan = len(rings) == 1 and p.convex_hull.area < Polygon(rings[0]).area * 1.001
-        body += [len(points), top, city.rgb555(color), int(fan)]
+
+def add_buildings(tiles, inner):
+    guessed_count = building_count = 0
+    for row, outline in overture_buildings():
+        if outline.area < k_min_building_area or outline.intersects(inner):
+            continue
+        height = building_height(row)
+        guessed_count += not (row["height"] or row["num_floors"])
+        tags = {"building:colour": row["facade_color"] or "", "building:material": row["facade_material"] or ""}
+        seed = int(abs(outline.centroid.x) * 7 + abs(outline.centroid.y) * 13)
+        _, color = city.style_and_color(tags, height, seed, outline.area)
+        top_decimeters = max(city.to_decimeters(height + city.k_street_level_meters), k_min_building_top_decimeters)
+        for polygon in city.polygons_in(outline.simplify(k_building_simplify_meters)):
+            tiles[tile_number_at(polygon.centroid.x, polygon.centroid.y)].append(Shape(polygon, top_decimeters, color))
+            building_count += 1
+    return building_count, guessed_count
+
+
+def draw_order(shape):
+    centroid = shape.polygon.centroid
+    return min(shape.top_decimeters, k_ground_max_decimeters), centroid.x // k_sort_strip_meters, centroid.y
+
+
+def encode_tile(tile_number, shapes):
+    corner_x = k_grid_min_meters + tile_number % k_tiles_per_row * k_tile_size_meters - k_spill_meters
+    corner_z = k_grid_min_meters + tile_number // k_tiles_per_row * k_tile_size_meters - k_spill_meters
+    words, vertex_count, last_point = [], 0, (0, 0)
+    for polygon, top_decimeters, color in sorted(shapes, key=draw_order):
+        outline = polygon.normalize()
+        rings = city.rings_of(outline if top_decimeters < k_ground_max_decimeters else Polygon(outline.exterior))
+        points = city.points_in(rings)
+        is_fan = len(rings) == 1 and polygon.convex_hull.area < Polygon(rings[0]).area * k_fan_max_hull_ratio
+        words += [len(points), top_decimeters, city.rgb555(color), int(is_fan)]
         for x, z in points:
-            here = round((x - x0) / STEP), round((z - z0) / STEP)
-            assert 0 <= min(here) and max(here) < 8000, "too far outside its tile"
-            body += [here[0] - last[0], here[1] - last[1]]
-            last = here
-        faces = [] if fan else city.triangles(rings)
-        if not fan:
-            body += [len(faces) // 3, *faces]
-        corners += (len(points) * 6 if top > FLAT else 0) + (len(points) * 3 - 6 if fan else len(faces))
-    words += [at, corners & 0xFFFF, corners >> 16, len(shapes), *body]
-    total += corners
-out = pathlib.Path(__file__).parent.parent / "ring.bin.gz"
-out.write_bytes(gzip.compress((np.array(words, dtype=np.int32) & 0xFFFF).astype("<u2").tobytes(), 9, mtime=0))
-print("tiles", len(tiles), "buildings", count, "height guessed", guesses, "vertices", total, "bytes", out.stat().st_size)
+            grid_point = round((x - corner_x) / k_file_step_meters), round((z - corner_z) / k_file_step_meters)
+            assert 0 <= min(grid_point) and max(grid_point) < k_max_tile_coordinate, "too far outside its tile"
+            words += [grid_point[0] - last_point[0], grid_point[1] - last_point[1]]
+            last_point = grid_point
+        if is_fan:
+            vertex_count += len(points) * 3 - 6
+        else:
+            faces = city.triangle_indices(rings)
+            words += [len(faces) // 3, *faces]
+            vertex_count += len(faces)
+        if top_decimeters > k_ground_max_decimeters:
+            vertex_count += len(points) * 6
+    header = [tile_number, vertex_count & city.k_word_mask, vertex_count >> 16, len(shapes)]
+    return header + words, vertex_count
+
+
+def main():
+    ring, inner = city.bounds_rectangle(city.k_ring_bounds), city.bounds_rectangle(city.k_city_bounds)
+    tiles = collections.defaultdict(list)
+    lay_ground(tiles, ring, inner)
+    building_count, guessed_count = add_buildings(tiles, inner)
+    words, total_vertex_count = [], 0
+    for tile_number, shapes in sorted(tiles.items()):
+        tile_words, vertex_count = encode_tile(tile_number, shapes)
+        words += tile_words
+        total_vertex_count += vertex_count
+    output_path = pathlib.Path(__file__).parent.parent / "ring.bin.gz"
+    file_words = (np.array(words, dtype=np.int32) & city.k_word_mask).astype("<u2")
+    output_path.write_bytes(gzip.compress(file_words.tobytes(), city.k_gzip_level, mtime=0))
+    print("tiles", len(tiles), "buildings", building_count, "height guessed", guessed_count, "vertices", total_vertex_count, "bytes", output_path.stat().st_size)
+
+
+if __name__ == "__main__":
+    main()

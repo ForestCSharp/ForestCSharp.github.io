@@ -1,39 +1,44 @@
-(function loadInteractiveMarkdeepSupport() {
+(function load_interactive_markdeep_support()
+{
 	"use strict";
 
-	if (!document.querySelector("link[data-cg-demo-styles]")) {
+	if (!document.querySelector("link[data-cg-demo-styles]"))
+	{
 		const stylesheet = document.createElement("link");
 		stylesheet.rel = "stylesheet";
-		stylesheet.href = "/shared/interactive/cg-demo.css?v=20260826u";
+		stylesheet.href = "/shared/interactive/cg-demo.css?v=20261229a";
 		stylesheet.dataset.cgDemoStyles = "";
 		document.head.append(stylesheet);
 	}
 
 	const options = window.markdeepOptions || {};
-	const previousOnLoad = options.onLoad;
+	const previous_on_load = options.onLoad;
 
-	options.onLoad = function initializeInteractiveDemos() {
-		if (typeof previousOnLoad === "function") {
-			previousOnLoad();
+	options.onLoad = function initialize_interactive_demos()
+	{
+		if (typeof previous_on_load === "function")
+		{
+			previous_on_load();
 		}
 
-		if (document.querySelector("script[data-cg-demo-bootstrap]")) {
+		if (document.querySelector("script[data-cg-demo-bootstrap]"))
+		{
 			return;
 		}
 
-		const importMap = document.createElement("script");
-		importMap.type = "importmap";
-		importMap.textContent = JSON.stringify({
+		const import_map = document.createElement("script");
+		import_map.type = "importmap";
+		import_map.textContent = JSON.stringify({
 			imports: {
 				three: "/shared/interactive/vendor/three/build/three.module.min.js",
 				"three/addons/": "/shared/interactive/vendor/three/addons/"
 			}
 		});
-		document.head.append(importMap);
+		document.head.append(import_map);
 
 		const bootstrap = document.createElement("script");
 		bootstrap.type = "module";
-		bootstrap.src = "/shared/interactive/bootstrap.js?v=20260826u";
+		bootstrap.src = "/shared/interactive/bootstrap.js?v=20261229a";
 		bootstrap.dataset.cgDemoBootstrap = "";
 		document.head.append(bootstrap);
 	};

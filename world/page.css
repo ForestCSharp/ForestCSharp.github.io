@@ -1,12 +1,11 @@
-/* How a page of the site looks inside the world's popup. world.js adds this after the page's
-   own theme, so the page on its own is unchanged. The popup behind it does the blurring. */
-
 html,
-body#md {
+body#md
+{
 	background: none;
 }
 
-html {
+html
+{
 	scrollbar-color: var(--line) transparent;
 }
 
@@ -15,11 +14,13 @@ body::before,
 .section-kicker,
 .about-panel .post-card-kicker,
 .post-card::before,
-.post-card::after {
+.post-card::after
+{
 	display: none;
 }
 
-body#md {
+body#md
+{
 	max-width: 908px;
 	margin: 0 auto;
 	padding: clamp(20px, 6vh, 64px) 24px 64px;
@@ -28,7 +29,8 @@ body#md {
 
 :is(.about-title, .post-list-title, .resume-title),
 .md div.title,
-.md big {
+.md big
+{
 	margin-top: 0;
 	font-family: var(--font-display);
 	font-size: clamp(1.7rem, 4vw, 2.3rem);
@@ -39,31 +41,36 @@ body#md {
 	white-space: normal;
 }
 
-.md :is(h1, h2, h3, h4, h5, h6, .nonumberh1, .nonumberh2, .nonumberh3, .nonumberh4) {
+.md :is(h1, h2, h3, h4, h5, h6, .nonumberh1, .nonumberh2, .nonumberh3, .nonumberh4)
+{
 	font-size: 1.35rem;
 	letter-spacing: 0;
 	text-transform: none;
 }
 
-.resume-section-heading {
+.resume-section-heading
+{
 	font-family: var(--font-display);
 	font-size: 1.2rem;
 	font-weight: 400;
 }
 
 .about-page,
-.post-list {
+.post-list
+{
 	display: block;
 	min-height: 0;
 	padding: 0;
 }
 
-.about-intro {
+.about-intro
+{
 	margin-top: 20px;
 	font-size: 1rem;
 }
 
-.about-panel {
+.about-panel
+{
 	max-width: none;
 	margin-top: 32px;
 	padding: 0;
@@ -72,7 +79,8 @@ body#md {
 	box-shadow: none;
 }
 
-.about-links {
+.about-links
+{
 	display: flex;
 	flex-wrap: wrap;
 	gap: 12px;
@@ -80,8 +88,8 @@ body#md {
 	border: 0;
 }
 
-/* The same boxes as the labels over the towers. */
-.md .about-links a:any-link {
+.md .about-links a:any-link
+{
 	min-height: 0;
 	padding: 8px 16px;
 	background: rgba(13, 17, 16, 0.45);
@@ -92,22 +100,26 @@ body#md {
 	text-transform: none;
 }
 
-.md .about-links a:any-link:is(:hover, :focus-visible) {
+.md .about-links a:any-link:is(:hover, :focus-visible)
+{
 	background: var(--ink);
 }
 
-.about-links a::after {
+.about-links a::after
+{
 	content: none;
 }
 
-.post-grid {
+.post-grid
+{
 	display: block;
 	background: none;
 	border: 0;
 	border-top: 1px solid var(--line-soft);
 }
 
-.post-card {
+.post-card
+{
 	display: block;
 	min-height: 0;
 	padding: 20px 16px;
@@ -115,46 +127,54 @@ body#md {
 	border-bottom: 1px solid var(--line-soft);
 }
 
-.post-card-kicker {
+.post-card-kicker
+{
 	font-weight: 400;
 	letter-spacing: 0;
 	text-transform: none;
 }
 
-.post-card-title {
+.post-card-title
+{
 	margin-top: 4px;
 	font-size: 1.35rem;
 	letter-spacing: 0;
 	text-transform: none;
 }
 
-.post-card-meta {
+.post-card-meta
+{
 	margin-top: 4px;
 	font-weight: 400;
 }
 
 .md .listing,
 .md pre.listing.tilde,
-.md pre.tilde {
+.md pre.tilde
+{
 	background: rgba(13, 17, 16, 0.55);
 	border-color: var(--line-soft);
 	box-shadow: none;
 }
 
-video {
+video
+{
 	box-shadow: none;
 }
 
-@media screen {
+@media screen
+{
 	.md table.table,
 	.md table.table :is(td, th),
-	.md table.table tr:nth-child(even) {
+	.md table.table tr:nth-child(even)
+	{
 		background: none;
 		border-color: var(--line-soft);
 		color: var(--ink);
 	}
 }
 
-.md .listing .hljs-comment {
+.md .listing .hljs-comment
+{
 	color: var(--ink-muted);
 }

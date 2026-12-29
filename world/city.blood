@@ -1,305 +1,520 @@
 namespace world
 
-// The map of Chicago in city.bin. data/build_city.py documents the format.
-// Units are metres: x runs east, z runs south, and the lake is at y = 0.
+const k_street_level_meters: f32 = 3.0
+const k_file_step_meters: f32 = 0.2
+const k_meters_per_decimeter: f32 = 0.1
+const k_word_range: u64 = 65536
+const k_word_range_f32: f32 = 65536.0
+const k_signed_word_limit: f32 = 32768.0
 
-const STREET_LEVEL: f32 = 3.0
-/// Metres to one step of a building's coordinates.
-const STEP: f32 = 0.2
+const k_grid_cell_meters: f32 = 8.0
+const k_grid_min_x_meters: f32 = -3600.0
+const k_grid_min_z_meters: f32 = -4600.0
+const k_grid_columns: u64 = 900
+const k_grid_rows: u64 = 1152
+const k_edge_sample_cells: f32 = 0.4
 
-// The tallest thing in each square of the city, for flying around it and pointing at it.
-const CELL: f32 = 8.0
-const GRID_X: f32 = -3600.0
-const GRID_Z: f32 = -4600.0
-const GRID_WIDTH: u64 = 900
-const GRID_DEPTH: u64 = 1152
+const k_record_ground: u64 = 1
+const k_record_solid: u64 = 2
+const k_record_trees: u64 = 3
+const k_record_ribbon: u64 = 4
 
-struct Reader { at: u64 }
+const k_solid_sloped_flag: u64 = 1
+const k_solid_pointed_flag: u64 = 2
+const k_solid_fan_flag: u64 = 4
+const k_max_solid_rings: u64 = 64
+const k_solid_seed_step: u32 = 37
 
-fn Reader.next(mut r: Reader, data: [u16]) -> u64 {
-    let v = data[r.at].to_u64()
-    r.at += 1
-    v
+const k_ground_layer_spacing_meters: f32 = 0.01
+const k_wall_bay_meters: f32 = 3.0
+const k_long_wall_meters: f32 = 6.0
+
+struct Reader
+{
+    position: u64
 }
 
-fn Reader.signed(mut r: Reader, data: [u16]) -> f32 {
-    let v = r.next(data).to_f32()
-    if v >= 32768.0 { v - 65536.0 } else { v }
+fn Reader.next(mut reader: Reader, words: [u16]) -> u64
+{
+    let word = words[reader.position].to_u64()
+    reader.position += 1
+    word
 }
 
-/// Read `n` points, each the difference from the one before, starting from `last`.
-fn Reader.points(mut r: Reader, data: [u16], n: u64, step: f32, mut last: math.Vec2, mut out: Vec<math.Vec2>) {
-    for _ in 0..n {
-        last.x += r.signed(data)
-        last.y += r.signed(data)
-        out.push(math.Vec2.new(last.x * step, last.y * step))
+fn Reader.next_u32(mut reader: Reader, words: [u16]) -> u32
+{
+    let low_word = reader.next(words)
+    let high_word = reader.next(words)
+    (low_word + high_word * k_word_range).to_u32()
+}
+
+fn Reader.next_signed(mut reader: Reader, words: [u16]) -> f32
+{
+    let value = reader.next(words).to_f32()
+    if value >= k_signed_word_limit
+    {
+        return value - k_word_range_f32
+    }
+    value
+}
+
+fn Reader.next_decimeters(mut reader: Reader, words: [u16]) -> f32
+{
+    reader.next(words).to_f32() * k_meters_per_decimeter
+}
+
+fn Reader.read_points(mut reader: Reader, words: [u16], point_count: u64, step_meters: f32, mut last_point: math.Vec2, mut points: Vec<math.Vec2>)
+{
+    for _ in 0..point_count
+    {
+        last_point.x += reader.next_signed(words)
+        last_point.y += reader.next_signed(words)
+        points.push(math.Vec2.new(last_point.x * step_meters, last_point.y * step_meters))
     }
 }
 
-/// Which cell holds a point, or `.None` off the map.
-fn cell_at(x: f32, z: f32) -> Option<u64> {
-    let col = (x - GRID_X) / CELL
-    let row = (z - GRID_Z) / CELL
-    if !(col >= 0.0) || !(row >= 0.0) || col >= GRID_WIDTH.to_f32() || row >= GRID_DEPTH.to_f32() { return .None }
-    .Some(row.to_u64() * GRID_WIDTH + col.to_u64())
+fn random_fraction(seed: u64, index: u64, step_count: u64) -> f32
+{
+    (std.rand.splitmix_word(seed, index) % step_count).to_f32() / step_count.to_f32()
 }
 
-fn raise(mut grid: [f32], x: f32, z: f32, top: f32) {
-    if cell_at(x, z) is .Some(i) && grid[i] < top { grid[i] = top }
+fn grid_cell_at(x: f32, z: f32) -> Option<u64>
+{
+    let column = (x - k_grid_min_x_meters) / k_grid_cell_meters
+    let row = (z - k_grid_min_z_meters) / k_grid_cell_meters
+    if !(column >= 0.0) || !(row >= 0.0) || column >= k_grid_columns.to_f32() || row >= k_grid_rows.to_f32()
+    {
+        return .None
+    }
+    .Some(row.to_u64() * k_grid_columns + column.to_u64())
 }
 
-/// Mark every cell a line crosses.
-fn raise_edge(mut grid: [f32], a: math.Vec2, b: math.Vec2, top: f32) {
-    let steps = (b.sub(a).length() / (CELL * 0.4)).to_u64() + 1
-    for i in 0..=steps {
-        let p = a.lerp(b, i.to_f32() / steps.to_f32())
-        raise(mut grid, p.x, p.y, top)
+fn raise_cell(mut height_grid: [f32], x: f32, z: f32, top: f32)
+{
+    if grid_cell_at(x, z) is .Some(cell_index) && height_grid[cell_index] < top
+    {
+        height_grid[cell_index] = top
     }
 }
 
-/// Mark every cell whose middle is inside a triangle.
-fn raise_tri(mut grid: [f32], a: math.Vec2, b: math.Vec2, c: math.Vec2, top: f32) {
-    let x0 = std.f32.floor((std.f32.min(a.x, std.f32.min(b.x, c.x)) - GRID_X) / CELL) * CELL + GRID_X + CELL * 0.5
-    let z0 = std.f32.floor((std.f32.min(a.y, std.f32.min(b.y, c.y)) - GRID_Z) / CELL) * CELL + GRID_Z + CELL * 0.5
-    let x1 = std.f32.max(a.x, std.f32.max(b.x, c.x))
-    let z1 = std.f32.max(a.y, std.f32.max(b.y, c.y))
-    let z = z0
-    while z < z1 {
-        let x = x0
-        while x < x1 {
-            let p = math.Vec2.new(x, z)
-            let u = side(a, b, p)
-            let v = side(b, c, p)
-            let w = side(c, a, p)
-            if (u >= 0.0 && v >= 0.0 && w >= 0.0) || (u <= 0.0 && v <= 0.0 && w <= 0.0) { raise(mut grid, x, z, top) }
-            x += CELL
-        }
-        z += CELL
+fn raise_edge(mut height_grid: [f32], edge_start: math.Vec2, edge_end: math.Vec2, top: f32)
+{
+    let step_count = (edge_end.sub(edge_start).length() / (k_grid_cell_meters * k_edge_sample_cells)).to_u64() + 1
+    for step_index in 0..=step_count
+    {
+        let point = edge_start.lerp(edge_end, step_index.to_f32() / step_count.to_f32())
+        raise_cell(mut height_grid, point.x, point.y, top)
     }
 }
 
-fn side(a: math.Vec2, b: math.Vec2, p: math.Vec2) -> f32 {
-    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+fn grid_cell_center(coordinate: f32, grid_min: f32) -> f32
+{
+    std.f32.floor((coordinate - grid_min) / k_grid_cell_meters) * k_grid_cell_meters + grid_min + k_grid_cell_meters * 0.5
 }
 
-fn read_ground(mut r: Reader, data: [u16], mut m: Mesh, mut points: Vec<math.Vec2>) {
-    let kind = r.next(data).to_u32()
-    let step = r.next(data).to_f32() * 0.1
-    let n = r.next(data)
-    points.clear()
-    let last = math.Vec2.ZERO
-    r.points(data, n, step, mut last, mut points)
-    let look = paint(GROUND, kind, 0)
-    // Rounded corners make neighbours overlap by slivers. A centimetre apart, one always wins.
-    let y = STREET_LEVEL + kind.to_f32() * 0.01
-    let faces = r.next(data)
-    for _ in 0..faces * 3 {
-        let p = points[r.next(data)]
-        m.corner(v3(p.x, y, p.y), look, 0.0, 0.0)
-    }
-}
-
-fn read_solid(mut r: Reader, data: [u16], mut m: Mesh, mut fine: Mesh, mut grid: [f32], mut points: Vec<math.Vec2>, seed: u32) {
-    let style = r.next(data).to_u32()
-    let look = paint(style, r.next(data).to_u32(), seed)
-    let base = r.next(data).to_f32() * 0.1
-    let top = r.next(data).to_f32() * 0.1
-    let flags = r.next(data)
-    let sloped = flags & 1 != 0
-    let pointed = flags & 2 != 0
-    let rings = r.next(data)
-    points.clear()
-    let ends: [u64; 64] = [0; 64]
-    let last = math.Vec2.ZERO
-    let kept = std.num.min(rings, 64)
-    for i in 0..rings {
-        let n = r.next(data)
-        r.points(data, n, STEP, mut last, mut points)
-        if i < kept { ends[i] = points.len() }
-    }
-    let tops: Vec<f32> = Vec.with_capacity(points.len())
-    for _ in 0..points.len() { tops.push(if sloped { r.next(data).to_f32() * 0.1 } else { top }) }
-
-    let middle = math.Vec2.ZERO
-    for p in points { middle = middle.add(p.scale(1.0f32 / points.len().to_f32())) }
-
-    let start: u64 = 0
-    // Long walls hold whole bays of 3 m. Round ones, made of short walls, carry on from one to the next.
-    let run: f32 = 0.0
-    for ring in 0..kept {
-        for i in start..ends[ring] {
-            let j = if i + 1 == ends[ring] { start } else { i + 1 }
-            let a = points[i]
-            let b = points[j]
-            if top > STREET_LEVEL { raise_edge(mut grid, a, b, top) }
-            let long = b.sub(a).length()
-            if long > 6.0 {
-                run = std.f32.ceil(run / 3.0) * 3.0
-                long = std.f32.round(long / 3.0) * 3.0
+fn raise_triangle(mut height_grid: [f32], vertex_0: math.Vec2, vertex_1: math.Vec2, vertex_2: math.Vec2, top: f32)
+{
+    let first_x = grid_cell_center(min_of_three(vertex_0.x, vertex_1.x, vertex_2.x), k_grid_min_x_meters)
+    let first_z = grid_cell_center(min_of_three(vertex_0.y, vertex_1.y, vertex_2.y), k_grid_min_z_meters)
+    let end_x = max_of_three(vertex_0.x, vertex_1.x, vertex_2.x)
+    let end_z = max_of_three(vertex_0.y, vertex_1.y, vertex_2.y)
+    let z = first_z
+    while z < end_z
+    {
+        let x = first_x
+        while x < end_x
+        {
+            let cell_center = math.Vec2.new(x, z)
+            let side_01 = side_of_line(vertex_0, vertex_1, cell_center)
+            let side_12 = side_of_line(vertex_1, vertex_2, cell_center)
+            let side_20 = side_of_line(vertex_2, vertex_0, cell_center)
+            let is_inside = (side_01 >= 0.0 && side_12 >= 0.0 && side_20 >= 0.0) || (side_01 <= 0.0 && side_12 <= 0.0 && side_20 <= 0.0)
+            if is_inside
+            {
+                raise_cell(mut height_grid, x, z, top)
             }
-            if pointed {
-                m.tri(v3(a.x, base, a.y), v3(b.x, base, b.y), v3(middle.x, top, middle.y), look)
-            } else if style == REGIS {
-                regis_wall(mut m, a, b, middle, top, look)
-            } else {
-                m.wall(v3(a.x, base, a.y), v3(b.x, base, b.y), v3(b.x, tops[j], b.y), v3(a.x, tops[i], a.y), look, run, run + long)
-            }
-            run += long
+            x += k_grid_cell_meters
         }
-        start = ends[ring]
-    }
-    if pointed { return }
-
-    let fan = flags & 4 != 0
-    let faces = if fan { points.len() - 2 } else { r.next(data) }
-    for f in 0..faces {
-        let i: u64 = 0
-        let j = f + 1
-        let k = f + 2
-        if !fan {
-            i = r.next(data)
-            j = r.next(data)
-            k = r.next(data)
-        }
-        let a = points[i]
-        let b = points[j]
-        let c = points[k]
-        m.tri(v3(a.x, tops[i], a.y), v3(b.x, tops[j], b.y), v3(c.x, tops[k], c.y), look)
-        if top > STREET_LEVEL { raise_tri(mut grid, a, b, c, top) }
-        if !sloped && style != PLAIN && top > STREET_LEVEL + 5.0 { roof_plant(mut fine, a, b, c, top, r.at + f) }
+        z += k_grid_cell_meters
     }
 }
 
-/// Paint on a road, and the cars beside it. The cars are made up.
-fn read_ribbon(mut r: Reader, data: [u16], mut m: Mesh, mut points: Vec<math.Vec2>) {
-    let kind = r.next(data).to_u32()
-    let half = r.next(data).to_f32() * 0.05
-    let road = r.next(data).to_f32() * 0.1
-    let oneway = r.next(data) == 1
-    let n = r.next(data)
+fn side_of_line(line_start: math.Vec2, line_end: math.Vec2, point: math.Vec2) -> f32
+{
+    (line_end.x - line_start.x) * (point.y - line_start.y) - (line_end.y - line_start.y) * (point.x - line_start.x)
+}
+
+fn read_ground(mut reader: Reader, words: [u16], mut mesh: Mesh, mut points: Vec<math.Vec2>)
+{
+    let ground_kind = reader.next(words).to_u32()
+    let step_meters = reader.next_decimeters(words)
+    let point_count = reader.next(words)
     points.clear()
-    let last = math.Vec2.ZERO
-    r.points(data, n, STEP, mut last, mut points)
-    let look = paint(GROUND, kind, 0)
-    let y = STREET_LEVEL + 0.06
-    let along: f32 = 0.0
-    let next_car: f32 = 8.0
-    for i in 0..points.len() - 1 {
-        let a = points[i]
-        let b = points[i + 1]
-        let d = b.sub(a)
-        let long = std.f32.max(d.length(), 0.01)
-        let ahead = d.scale(1.0f32 / long)
-        let side = math.Vec2.new(-ahead.y * half, ahead.x * half)
-        m.wall(v3(a.x - side.x, y, a.y - side.y), v3(b.x - side.x, y, b.y - side.y), v3(b.x + side.x, y, b.y + side.y), v3(a.x + side.x, y, a.y + side.y), look, along, along + long)
-        if road > 0.0 {
-            while next_car < along + long {
-                let id = m.cars.len()
-                let chance = (std.rand.splitmix_word(3, id) % 1024).to_f32() / 1024.0
-                let flip: f32 = if std.rand.splitmix_word(4, id) % 2 == 0 { 1.0 } else { -1.0 }
-                let out = flip * (if road > 6.0 { road * (if chance > 0.5 { 0.72 } else { 0.27 }) } else { road * 0.5 })
-                let p = a.add(ahead.scale(next_car - along))
-                // Keep right.
-                let heading = std.f32.atan2(ahead.x, ahead.y) + (if flip < 0.0 && !oneway { std.f32.PI } else { 0.0 })
-                for v in [p.x - ahead.y * out, p.y + ahead.x * out, heading, chance] { m.cars.push(v) }
-                next_car += 9.0f32 + 46.0 * chance * chance
-            }
-        }
-        along += long
+    let last_point = math.Vec2.ZERO
+    reader.read_points(words, point_count, step_meters, mut last_point, mut points)
+    let paint = pack_paint(k_style_ground, ground_kind, 0)
+    let y = k_street_level_meters + ground_kind.to_f32() * k_ground_layer_spacing_meters
+    let face_count = reader.next(words)
+    for _ in 0..face_count * 3
+    {
+        let point = points[reader.next(words)]
+        mesh.vertex(vec3(point.x, y, point.y), paint, 0.0, 0.0)
     }
 }
 
-/// Fans, chillers and stair heads. Every big flat roof has some; where they stand is made up.
-fn roof_plant(mut m: Mesh, a: math.Vec2, b: math.Vec2, c: math.Vec2, top: f32, id: u64) {
-    let area = std.f32.abs(side(a, b, c)) * 0.5
-    if area < 180.0 { return }
-    let ab = b.sub(a)
-    let u = ab.scale(1.0f32 / std.f32.max(ab.length(), 0.01))
-    let v = math.Vec2.new(-u.y, u.x)
-    let count = std.num.min((area / 400.0).to_u64() + 1, 4)
-    for i in 0..count {
-        let s = 0.22f32 + (std.rand.splitmix_word(id, i * 5) % 256).to_f32() / 512.0
-        let t = (0.94f32 - s) * (0.25f32 + (std.rand.splitmix_word(id, i * 5 + 1) % 256).to_f32() / 512.0)
-        let p = a.add(b.sub(a).scale(s)).add(c.sub(a).scale(t))
-        let big = std.f32.min(std.f32.sqrt(area) * 0.13, 5.0)
-        let w = big * (0.35f32 + (std.rand.splitmix_word(id, i * 5 + 2) % 256).to_f32() / 256.0 * 0.65)
-        let d = big * (0.35f32 + (std.rand.splitmix_word(id, i * 5 + 3) % 256).to_f32() / 256.0 * 0.4)
-        let h = 0.9f32 + (std.rand.splitmix_word(id, i * 5 + 4) % 256).to_f32() / 256.0 * std.f32.min(big, 3.0)
-        let look = paint(PLAIN, [rgb(0x9a9a96), rgb(0x7d7f80), rgb(0xb4b2ac), rgb(0x5f6163)][std.rand.splitmix_word(id, i + 90) % 4], 0)
-        let q: [math.Vec2; 4] = [p.sub(u.scale(w)).sub(v.scale(d)), p.add(u.scale(w)).sub(v.scale(d)), p.add(u.scale(w)).add(v.scale(d)), p.sub(u.scale(w)).add(v.scale(d))]
-        for k in 0..4u64 {
-            let e = q[k]
-            let f = q[(k + 1) % 4]
-            m.quad(v3(e.x, top, e.y), v3(f.x, top, f.y), v3(f.x, top + h, f.y), v3(e.x, top + h, e.y), look)
-        }
-        m.quad(v3(q[0].x, top + h, q[0].y), v3(q[1].x, top + h, q[1].y), v3(q[2].x, top + h, q[2].y), v3(q[3].x, top + h, q[3].y), look)
-    }
-}
+const k_plant_min_roof_height_meters: f32 = 5.0
 
-/// Every tree on the map, where it stands. Their sizes are made up.
-fn read_trees(mut r: Reader, data: [u16], mut m: Mesh, mut grid: [f32], mut points: Vec<math.Vec2>) {
+fn read_solid(mut reader: Reader, words: [u16], mut mesh: Mesh, mut fine_mesh: Mesh, mut height_grid: [f32], mut points: Vec<math.Vec2>, seed: u32)
+{
+    let style = reader.next(words).to_u32()
+    let paint = pack_paint(style, reader.next(words).to_u32(), seed)
+    let base = reader.next_decimeters(words)
+    let top = reader.next_decimeters(words)
+    let flags = reader.next(words)
+    let is_sloped = flags & k_solid_sloped_flag != 0
+    let is_pointed = flags & k_solid_pointed_flag != 0
+    let is_roof_fan = flags & k_solid_fan_flag != 0
+    let is_above_street = top > k_street_level_meters
+    let ring_count = reader.next(words)
     points.clear()
-    let last = math.Vec2.ZERO
-    let n = r.next(data)
-    r.points(data, n, STEP, mut last, mut points)
-    for i in 0..points.len() {
-        let p = points[i]
-        let size = 0.7f32 + (std.rand.splitmix_word(1, i) % 64).to_f32() / 100.0
-        for v in [p.x, p.y, size, (std.rand.splitmix_word(2, i) % 1024).to_f32() / 1024.0] { m.trees.push(v) }
-        raise(mut grid, p.x, p.y, STREET_LEVEL + 9.6 * size)
+    let ring_ends: [u64; 64] = [0; 64]
+    let last_point = math.Vec2.ZERO
+    let kept_ring_count = std.num.min(ring_count, k_max_solid_rings)
+    for ring_index in 0..ring_count
+    {
+        let point_count = reader.next(words)
+        reader.read_points(words, point_count, k_file_step_meters, mut last_point, mut points)
+        if ring_index < kept_ring_count
+        {
+            ring_ends[ring_index] = points.len()
+        }
+    }
+    let point_tops: Vec<f32> = Vec.filled(points.len(), top)
+    if is_sloped
+    {
+        for point_index in 0..points.len()
+        {
+            point_tops[point_index] = reader.next_decimeters(words)
+        }
+    }
+
+    let center = math.Vec2.ZERO
+    for point in points
+    {
+        center = center.add(point.scale(1.0f32 / points.len().to_f32()))
+    }
+
+    let ring_start: u64 = 0
+    let wall_distance: f32 = 0.0
+    for ring_index in 0..kept_ring_count
+    {
+        for start_index in ring_start..ring_ends[ring_index]
+        {
+            let end_index = if start_index + 1 == ring_ends[ring_index]
+            {
+                ring_start
+            }
+            else
+            {
+                start_index + 1
+            }
+            let wall_start = points[start_index]
+            let wall_end = points[end_index]
+            if is_above_street
+            {
+                raise_edge(mut height_grid, wall_start, wall_end, top)
+            }
+            let wall_length = wall_end.sub(wall_start).length()
+            if wall_length > k_long_wall_meters
+            {
+                wall_distance = std.f32.ceil(wall_distance / k_wall_bay_meters) * k_wall_bay_meters
+                wall_length = std.f32.round(wall_length / k_wall_bay_meters) * k_wall_bay_meters
+            }
+            if is_pointed
+            {
+                mesh.triangle(vec3(wall_start.x, base, wall_start.y), vec3(wall_end.x, base, wall_end.y), vec3(center.x, top, center.y), paint)
+            }
+            else if style == k_style_regis
+            {
+                add_regis_wall(mut mesh, wall_start, wall_end, center, top, paint)
+            }
+            else
+            {
+                mesh.wall(vec3(wall_start.x, base, wall_start.y), vec3(wall_end.x, base, wall_end.y), vec3(wall_end.x, point_tops[end_index], wall_end.y), vec3(wall_start.x, point_tops[start_index], wall_start.y), paint, wall_distance, wall_distance + wall_length)
+            }
+            wall_distance += wall_length
+        }
+        ring_start = ring_ends[ring_index]
+    }
+    if is_pointed
+    {
+        return
+    }
+
+    let has_roof_plant = !is_sloped && style != k_style_plain && top > k_street_level_meters + k_plant_min_roof_height_meters
+    let face_count = if is_roof_fan
+    {
+        points.len() - 2
+    }
+    else
+    {
+        reader.next(words)
+    }
+    for face_index in 0..face_count
+    {
+        let index_0: u64 = 0
+        let index_1 = face_index + 1
+        let index_2 = face_index + 2
+        if !is_roof_fan
+        {
+            index_0 = reader.next(words)
+            index_1 = reader.next(words)
+            index_2 = reader.next(words)
+        }
+        let vertex_0 = points[index_0]
+        let vertex_1 = points[index_1]
+        let vertex_2 = points[index_2]
+        mesh.triangle(vec3(vertex_0.x, point_tops[index_0], vertex_0.y), vec3(vertex_1.x, point_tops[index_1], vertex_1.y), vec3(vertex_2.x, point_tops[index_2], vertex_2.y), paint)
+        if is_above_street
+        {
+            raise_triangle(mut height_grid, vertex_0, vertex_1, vertex_2, top)
+        }
+        if has_roof_plant
+        {
+            add_roof_plant(mut fine_mesh, vertex_0, vertex_1, vertex_2, top, reader.position + face_index)
+        }
     }
 }
 
-/// Room for the landmarks and roof plant, which the file does not count.
-const ADDED: u64 = 700000
+const k_ribbon_half_width_unit_meters: f32 = 0.05
+const k_ribbon_height_meters: f32 = 0.06
+const k_min_segment_meters: f32 = 0.01
+const k_first_car_distance_meters: f32 = 8.0
+const k_car_min_gap_meters: f32 = 9.0
+const k_car_extra_gap_meters: f32 = 46.0
+const k_car_id_seed: u64 = 3
+const k_car_side_seed: u64 = 4
+const k_random_steps: u64 = 1024
+const k_two_lane_half_road_meters: f32 = 6.0
+const k_outer_lane_fraction: f32 = 0.72
+const k_inner_lane_fraction: f32 = 0.27
 
-/// Build the whole city, and fill `grid` with its heights. The second mesh holds the small things.
-fn build_city(data: [u16], mut grid: [f32]) -> (Mesh, Mesh) {
-    for h in mut grid { h = 0.0 }
-    let count = data[0].to_u64() + data[1].to_u64() * 65536
-    let m = Mesh { data: Vec.with_capacity((count + 55000) * VERTEX_FLOATS), trees: [], cars: [] }
-    let fine = Mesh { data: Vec.with_capacity(ADDED * VERTEX_FLOATS), trees: [], cars: [] }
-    let far: f32 = 60000.0
-    m.quad(v3(-far, 0.0, -far), v3(far, 0.0, -far), v3(far, 0.0, far), v3(-far, 0.0, far), paint(WATER, 0, 0))
+fn car_lane_offset(half_road_width: f32, car_id: f32) -> f32
+{
+    if half_road_width <= k_two_lane_half_road_meters
+    {
+        return half_road_width * 0.5
+    }
+    if car_id > 0.5
+    {
+        return half_road_width * k_outer_lane_fraction
+    }
+    half_road_width * k_inner_lane_fraction
+}
 
-    let r = Reader { at: 2 }
+fn read_ribbon(mut reader: Reader, words: [u16], mut mesh: Mesh, mut points: Vec<math.Vec2>)
+{
+    let ground_kind = reader.next(words).to_u32()
+    let half_width = reader.next(words).to_f32() * k_ribbon_half_width_unit_meters
+    let half_road_width = reader.next_decimeters(words)
+    let is_one_way = reader.next(words) == 1
+    let point_count = reader.next(words)
+    points.clear()
+    let last_point = math.Vec2.ZERO
+    reader.read_points(words, point_count, k_file_step_meters, mut last_point, mut points)
+    let paint = pack_paint(k_style_ground, ground_kind, 0)
+    let y = k_street_level_meters + k_ribbon_height_meters
+    let distance: f32 = 0.0
+    let next_car_distance = k_first_car_distance_meters
+    for point_index in 0..points.len() - 1
+    {
+        let segment_start = points[point_index]
+        let segment_end = points[point_index + 1]
+        let segment = segment_end.sub(segment_start)
+        let segment_length = std.f32.max(segment.length(), k_min_segment_meters)
+        let road_dir = segment.scale(1.0f32 / segment_length)
+        let side_offset = math.Vec2.new(-road_dir.y * half_width, road_dir.x * half_width)
+        mesh.wall(vec3(segment_start.x - side_offset.x, y, segment_start.y - side_offset.y), vec3(segment_end.x - side_offset.x, y, segment_end.y - side_offset.y), vec3(segment_end.x + side_offset.x, y, segment_end.y + side_offset.y), vec3(segment_start.x + side_offset.x, y, segment_start.y + side_offset.y), paint, distance, distance + segment_length)
+        while half_road_width > 0.0 && next_car_distance < distance + segment_length
+        {
+            let random_index = mesh.cars.len()
+            let car_id = random_fraction(k_car_id_seed, random_index, k_random_steps)
+            let is_on_right = std.rand.splitmix_word(k_car_side_seed, random_index) % 2 == 0
+            let lane_offset = car_lane_offset(half_road_width, car_id)
+            let heading = std.f32.atan2(road_dir.x, road_dir.y)
+            if !is_on_right
+            {
+                lane_offset = -lane_offset
+                if !is_one_way
+                {
+                    heading += std.f32.PI
+                }
+            }
+            let road_point = segment_start.add(road_dir.scale(next_car_distance - distance))
+            for value in [road_point.x - road_dir.y * lane_offset, road_point.y + road_dir.x * lane_offset, heading, car_id]
+            {
+                mesh.cars.push(value)
+            }
+            next_car_distance += k_car_min_gap_meters + k_car_extra_gap_meters * car_id * car_id
+        }
+        distance += segment_length
+    }
+}
+
+const k_plant_min_area_square_meters: f32 = 180.0
+const k_plant_area_per_unit_square_meters: f32 = 400.0
+const k_plant_max_units: u64 = 4
+const k_plant_random_steps: u64 = 256
+const k_plant_values_per_unit: u64 = 5
+const k_plant_color_index_offset: u64 = 90
+const k_plant_min_edge_fraction: f32 = 0.22
+const k_plant_max_edge_fraction: f32 = 0.94
+const k_plant_min_depth_fraction: f32 = 0.25
+const k_plant_size_per_root_area: f32 = 0.13
+const k_plant_max_half_size_meters: f32 = 5.0
+const k_plant_min_size_fraction: f32 = 0.35
+const k_plant_width_variation: f32 = 0.65
+const k_plant_depth_variation: f32 = 0.4
+const k_plant_min_height_meters: f32 = 0.9
+const k_plant_max_extra_height_meters: f32 = 3.0
+const k_plant_colors: [u32; 4] = [0x9a9a96, 0x7d7f80, 0xb4b2ac, 0x5f6163]
+
+fn add_roof_plant(mut mesh: Mesh, vertex_0: math.Vec2, vertex_1: math.Vec2, vertex_2: math.Vec2, roof_y: f32, roof_id: u64)
+{
+    let area = std.f32.abs(side_of_line(vertex_0, vertex_1, vertex_2)) * 0.5
+    if area < k_plant_min_area_square_meters
+    {
+        return
+    }
+    let edge_01 = vertex_1.sub(vertex_0)
+    let edge_02 = vertex_2.sub(vertex_0)
+    let width_dir = edge_01.scale(1.0f32 / std.f32.max(edge_01.length(), k_min_segment_meters))
+    let depth_dir = math.Vec2.new(-width_dir.y, width_dir.x)
+    let unit_count = std.num.min((area / k_plant_area_per_unit_square_meters).to_u64() + 1, k_plant_max_units)
+    for unit_index in 0..unit_count
+    {
+        let random_index = unit_index * k_plant_values_per_unit
+        let edge_fraction = k_plant_min_edge_fraction + random_fraction(roof_id, random_index, k_plant_random_steps) * 0.5
+        let depth_fraction = (k_plant_max_edge_fraction - edge_fraction) * (k_plant_min_depth_fraction + random_fraction(roof_id, random_index + 1, k_plant_random_steps) * 0.5)
+        let center = vertex_0.add(edge_01.scale(edge_fraction)).add(edge_02.scale(depth_fraction))
+        let max_half_size = std.f32.min(std.f32.sqrt(area) * k_plant_size_per_root_area, k_plant_max_half_size_meters)
+        let half_width = max_half_size * (k_plant_min_size_fraction + random_fraction(roof_id, random_index + 2, k_plant_random_steps) * k_plant_width_variation)
+        let half_depth = max_half_size * (k_plant_min_size_fraction + random_fraction(roof_id, random_index + 3, k_plant_random_steps) * k_plant_depth_variation)
+        let unit_height = k_plant_min_height_meters + random_fraction(roof_id, random_index + 4, k_plant_random_steps) * std.f32.min(max_half_size, k_plant_max_extra_height_meters)
+        let color = k_plant_colors[std.rand.splitmix_word(roof_id, unit_index + k_plant_color_index_offset) % k_plant_colors.len()]
+        let paint = pack_paint(k_style_plain, rgb555(color), 0)
+        let width_offset = width_dir.scale(half_width)
+        let depth_offset = depth_dir.scale(half_depth)
+        let unit_top = roof_y + unit_height
+        let corners: [math.Vec2; 4] = [
+            center.sub(width_offset).sub(depth_offset),
+            center.add(width_offset).sub(depth_offset),
+            center.add(width_offset).add(depth_offset),
+            center.sub(width_offset).add(depth_offset),
+        ]
+        for corner_index in 0..corners.len()
+        {
+            let wall_start = corners[corner_index]
+            let wall_end = corners[(corner_index + 1) % corners.len()]
+            mesh.quad(vec3(wall_start.x, roof_y, wall_start.y), vec3(wall_end.x, roof_y, wall_end.y), vec3(wall_end.x, unit_top, wall_end.y), vec3(wall_start.x, unit_top, wall_start.y), paint)
+        }
+        mesh.quad(vec3(corners[0].x, unit_top, corners[0].y), vec3(corners[1].x, unit_top, corners[1].y), vec3(corners[2].x, unit_top, corners[2].y), vec3(corners[3].x, unit_top, corners[3].y), paint)
+    }
+}
+
+const k_tree_size_seed: u64 = 1
+const k_tree_id_seed: u64 = 2
+const k_tree_min_size: f32 = 0.7
+const k_tree_size_step_count: u64 = 64
+const k_tree_size_steps_per_unit: f32 = 100.0
+const k_tree_obstacle_height_meters: f32 = 9.6
+
+fn read_trees(mut reader: Reader, words: [u16], mut mesh: Mesh, mut height_grid: [f32], mut points: Vec<math.Vec2>)
+{
+    points.clear()
+    let last_point = math.Vec2.ZERO
+    let tree_count = reader.next(words)
+    reader.read_points(words, tree_count, k_file_step_meters, mut last_point, mut points)
+    for tree_index in 0..points.len()
+    {
+        let point = points[tree_index]
+        let size = k_tree_min_size + (std.rand.splitmix_word(k_tree_size_seed, tree_index) % k_tree_size_step_count).to_f32() / k_tree_size_steps_per_unit
+        for value in [point.x, point.y, size, random_fraction(k_tree_id_seed, tree_index, k_random_steps)]
+        {
+            mesh.trees.push(value)
+        }
+        raise_cell(mut height_grid, point.x, point.y, k_street_level_meters + k_tree_obstacle_height_meters * size)
+    }
+}
+
+const k_added_vertex_capacity: u64 = 700000
+const k_landmark_vertex_capacity: u64 = 55000
+const k_lake_reach_meters: f32 = 60000.0
+
+fn build_city(words: [u16], mut height_grid: [f32]) -> (Mesh, Mesh)
+{
+    for height in mut height_grid
+    {
+        height = 0.0
+    }
+    let reader = Reader { position: 0 }
+    let file_vertex_count = reader.next_u32(words).to_u64()
+    let mesh = Mesh { vertex_data: Vec.with_capacity((file_vertex_count + k_landmark_vertex_capacity) * k_vertex_float_count), trees: [], cars: [] }
+    let fine_mesh = Mesh { vertex_data: Vec.with_capacity(k_added_vertex_capacity * k_vertex_float_count), trees: [], cars: [] }
+    let reach = k_lake_reach_meters
+    mesh.quad(vec3(-reach, 0.0, -reach), vec3(reach, 0.0, -reach), vec3(reach, 0.0, reach), vec3(-reach, 0.0, reach), pack_paint(k_style_water, 0, 0))
+
     let points: Vec<math.Vec2> = []
-    let seed: u32 = 0
-    while r.at < data.len() {
-        let record = r.next(data)
-        if record == 1 {
-            read_ground(mut r, data, mut m, mut points)
-        } else if record == 2 {
-            seed += 1
-            read_solid(mut r, data, mut m, mut fine, mut grid, mut points, seed * 37)
-        } else if record == 4 {
-            read_ribbon(mut r, data, mut fine, mut points)
-        } else if record == 3 {
-            read_trees(mut r, data, mut m, mut grid, mut points)
-        } else {
+    let solid_count: u32 = 0
+    while reader.position < words.len()
+    {
+        let record_kind = reader.next(words)
+        if record_kind == k_record_ground
+        {
+            read_ground(mut reader, words, mut mesh, mut points)
+        }
+        else if record_kind == k_record_solid
+        {
+            solid_count += 1
+            read_solid(mut reader, words, mut mesh, mut fine_mesh, mut height_grid, mut points, solid_count * k_solid_seed_step)
+        }
+        else if record_kind == k_record_ribbon
+        {
+            read_ribbon(mut reader, words, mut fine_mesh, mut points)
+        }
+        else if record_kind == k_record_trees
+        {
+            read_trees(mut reader, words, mut mesh, mut height_grid, mut points)
+        }
+        else
+        {
             break
         }
     }
-    hancock(mut m, mut grid)
-    wheel(mut m, mut grid)
-    bean(mut m, mut grid)
-    (m, fine)
+    add_hancock(mut mesh, mut height_grid)
+    add_centennial_wheel(mut mesh, mut height_grid)
+    add_bean(mut mesh, mut height_grid)
+    (mesh, fine_mesh)
 }
 
-fn height_at(grid: [f32], x: f32, z: f32) -> f32 {
-    match cell_at(x, z) {
-        .Some(i) => grid[i]
+fn height_at(height_grid: [f32], x: f32, z: f32) -> f32
+{
+    match grid_cell_at(x, z)
+    {
+        .Some(cell_index) => height_grid[cell_index]
         .None => 0.0
     }
 }
 
-/// The tallest thing within a cell or so of a point.
-fn height_near(grid: [f32], x: f32, z: f32) -> f32 {
-    let best: f32 = 0.0
-    for row in 0..3u64 {
-        for col in 0..3u64 {
-            best = std.f32.max(best, height_at(grid, x + (col.to_f32() - 1.0) * CELL, z + (row.to_f32() - 1.0) * CELL))
+fn tallest_nearby(height_grid: [f32], x: f32, z: f32) -> f32
+{
+    let tallest: f32 = 0.0
+    for row in 0..3u64
+    {
+        for column in 0..3u64
+        {
+            tallest = std.f32.max(tallest, height_at(height_grid, x + (column.to_f32() - 1.0) * k_grid_cell_meters, z + (row.to_f32() - 1.0) * k_grid_cell_meters))
         }
     }
-    best
+    tallest
 }

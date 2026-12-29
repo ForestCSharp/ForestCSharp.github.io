@@ -2,21 +2,21 @@
 
 set -eu
 
-SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-RESUME_FILE="${SCRIPT_DIR}/resume/forest-sharp-resume.html"
+script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+resume_file="${script_dir}/resume/forest-sharp-resume.html"
 
-if [ ! -f "$RESUME_FILE" ]; then
-    echo "Resume file not found: $RESUME_FILE" >&2
+if [ ! -f "$resume_file" ]; then
+    echo "Resume file not found: $resume_file" >&2
     exit 1
 fi
 
 if command -v open >/dev/null 2>&1; then
-    open "$RESUME_FILE"
+    open "$resume_file"
 elif command -v xdg-open >/dev/null 2>&1; then
-    xdg-open "$RESUME_FILE" >/dev/null 2>&1 &
+    xdg-open "$resume_file" >/dev/null 2>&1 &
 elif command -v start >/dev/null 2>&1; then
-    start "$RESUME_FILE"
+    start "$resume_file"
 else
     echo "Open this file in your browser:"
-    echo "$RESUME_FILE"
+    echo "$resume_file"
 fi

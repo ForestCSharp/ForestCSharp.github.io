@@ -1,105 +1,140 @@
 namespace world
 
-// The city around the detailed map, as plain blocks. data/build_blocks.py makes the file.
-// It is too far off to cast shadows, show in reflections or be flown into.
+const k_block_tile_size_meters: f32 = 1000.0
+const k_block_tiles_per_row: u32 = 64
+const k_block_grid_min_meters: f32 = -32000.0
+const k_block_spill_meters: f32 = 500.0
+const k_block_file_step_meters: f32 = 0.4
+const k_block_ground_max_decimeters: u64 = 40
+const k_block_wall_base_decimeters: u64 = 29
+const k_block_wall_base_meters: f32 = 2.9
+const k_block_tile_capacity: u64 = 200
+const k_block_plan_units_per_meter: f32 = 20.0
+const k_block_roof_flag: u64 = 32768
+const k_block_vertex_word_count: u64 = 4
+const k_bytes_per_word: u64 = 2
 
-/// Tiles a kilometre square and `BLOCKS_ACROSS` to a row, from `BLOCKS_GRID` east and south.
-const BLOCKS_TILE: f32 = 1000.0
-const BLOCKS_ACROSS: u32 = 64
-const BLOCKS_GRID: f32 = -32000.0
-/// Points are measured from this far outside a tile's corner.
-const BLOCKS_SPILL: f32 = 500.0
-const BLOCKS_STEP: f32 = 0.4
-/// Anything lower, in decimetres, is ground and has no walls.
-const BLOCKS_FLAT: u64 = 40
-/// shortcut: room for the ring, raise it to about 900 for the whole city.
-const BLOCKS_MOST: u64 = 200
-
-/// One tile on the GPU, with a box around it.
 @repr(C)
 @derive(Copy)
-pub struct Blocks {
-    box: Tile
-    buffer: u32
-    /// Its number, from which the shader knows where it is.
-    at: u32
+pub struct BlockTile
+{
+    bounds: Tile
+    vertex_buffer: u32
+    tile_number: u32
 }
 
-const NO_BLOCKS: Blocks = Blocks { box: NO_TILE, buffer: 0, at: 0 }
+const k_empty_block_tile: BlockTile = BlockTile { bounds: k_empty_tile, vertex_buffer: 0, tile_number: 0 }
 
-/// Four words a corner: x and z in 5 cm from the spill's corner, y in 10 cm, and the colour
-/// with the top bit set on a roof.
-fn block_corner(mut out: Vec<u16>, p: math.Vec2, y: u64, color: u64) {
-    out.push((p.x * 20.0 + 0.5).to_u16())
-    out.push((p.y * 20.0 + 0.5).to_u16())
-    out.push(y.to_u16())
-    out.push(color.to_u16())
+fn push_block_vertex(mut vertex_words: Vec<u16>, plan_position: math.Vec2, height_decimeters: u64, color: u64)
+{
+    vertex_words.push((plan_position.x * k_block_plan_units_per_meter + 0.5).to_u16())
+    vertex_words.push((plan_position.y * k_block_plan_units_per_meter + 0.5).to_u16())
+    vertex_words.push(height_decimeters.to_u16())
+    vertex_words.push(color.to_u16())
 }
 
-/// Read the next tile's corners into `out`. Answers its number and a box around it.
-fn read_blocks(mut r: Reader, data: [u16], mut out: Vec<u16>, mut points: Vec<math.Vec2>) -> (u32, Tile) {
-    let at = r.next(data).to_u32()
-    let low = r.next(data)
-    let t = NO_TILE
-    t.parts[0].count = (low + r.next(data) * 65536).to_u32()
-    let corner = v3((at % BLOCKS_ACROSS).to_f32(), 0.0, (at / BLOCKS_ACROSS).to_f32()).scale(BLOCKS_TILE).add(v3(BLOCKS_GRID - BLOCKS_SPILL, 0.0, BLOCKS_GRID - BLOCKS_SPILL))
-    let last = math.Vec2.ZERO
-    let solids = r.next(data)
-    for _ in 0..solids {
-        let n = r.next(data)
-        let top = r.next(data)
-        let color = r.next(data)
-        let fan = r.next(data) == 1
-        points.clear()
-        r.points(data, n, BLOCKS_STEP, mut last, mut points)
-        for i in 0..(if top < BLOCKS_FLAT { 0 } else { n }) {
-            let (a, b) = (points[i], points[(i + 1) % n])
-            block_corner(mut out, a, 29, color)
-            block_corner(mut out, b, 29, color)
-            block_corner(mut out, b, top, color)
-            block_corner(mut out, a, 29, color)
-            block_corner(mut out, b, top, color)
-            block_corner(mut out, a, top, color)
+fn push_block_walls(mut vertex_words: Vec<u16>, outline: [math.Vec2], top_decimeters: u64, color: u64)
+{
+    for point_index in 0..outline.len()
+    {
+        let wall_start = outline[point_index]
+        let wall_end = outline[(point_index + 1) % outline.len()]
+        push_block_vertex(mut vertex_words, wall_start, k_block_wall_base_decimeters, color)
+        push_block_vertex(mut vertex_words, wall_end, k_block_wall_base_decimeters, color)
+        push_block_vertex(mut vertex_words, wall_end, top_decimeters, color)
+        push_block_vertex(mut vertex_words, wall_start, k_block_wall_base_decimeters, color)
+        push_block_vertex(mut vertex_words, wall_end, top_decimeters, color)
+        push_block_vertex(mut vertex_words, wall_start, top_decimeters, color)
+    }
+}
+
+fn read_block_tile(mut reader: Reader, words: [u16], mut vertex_words: Vec<u16>, mut outline: Vec<math.Vec2>) -> (u32, Tile)
+{
+    let tile_number = reader.next(words).to_u32()
+    let bounds = k_empty_tile
+    bounds.ranges[0].vertex_count = reader.next_u32(words)
+    let grid_position = vec3((tile_number % k_block_tiles_per_row).to_f32(), 0.0, (tile_number / k_block_tiles_per_row).to_f32())
+    let tile_corner = grid_position.scale(k_block_tile_size_meters).add(vec3(k_block_grid_min_meters - k_block_spill_meters, 0.0, k_block_grid_min_meters - k_block_spill_meters))
+    let last_point = math.Vec2.ZERO
+    let shape_count = reader.next(words)
+    for _ in 0..shape_count
+    {
+        let point_count = reader.next(words)
+        let top_decimeters = reader.next(words)
+        let color = reader.next(words)
+        let is_roof_fan = reader.next(words) == 1
+        outline.clear()
+        reader.read_points(words, point_count, k_block_file_step_meters, mut last_point, mut outline)
+        if top_decimeters >= k_block_ground_max_decimeters
+        {
+            push_block_walls(mut vertex_words, outline, top_decimeters, color)
         }
-        for p in points {
-            t.hold(corner.add(v3(p.x, 2.9, p.y)), 0.0)
-            t.hold(corner.add(v3(p.x, top.to_f32() * 0.1, p.y)), 0.0)
+        for point in outline
+        {
+            bounds.include(tile_corner.add(vec3(point.x, k_block_wall_base_meters, point.y)), 0.0)
+            bounds.include(tile_corner.add(vec3(point.x, top_decimeters.to_f32() * k_meters_per_decimeter, point.y)), 0.0)
         }
-        let faces = if fan { n - 2 } else { r.next(data) }
-        for i in 0..faces {
-            for k in 0..3u64 {
-                let p = if !fan { r.next(data) } else if k == 0 { 0u64 } else { i + k }
-                block_corner(mut out, points[p], top, color + 32768)
+        let roof_color = color + k_block_roof_flag
+        if is_roof_fan
+        {
+            for face_index in 0..point_count - 2
+            {
+                push_block_vertex(mut vertex_words, outline[0], top_decimeters, roof_color)
+                push_block_vertex(mut vertex_words, outline[face_index + 1], top_decimeters, roof_color)
+                push_block_vertex(mut vertex_words, outline[face_index + 2], top_decimeters, roof_color)
+            }
+        }
+        else
+        {
+            let face_count = reader.next(words)
+            for _ in 0..face_count * 3
+            {
+                push_block_vertex(mut vertex_words, outline[reader.next(words)], top_decimeters, roof_color)
             }
         }
     }
-    (at, t)
+    (tile_number, bounds)
 }
 
-/// Add the tile that starts at `from`. Answers where the next one starts, or 0 when there is none.
-/// One at a time, so that the page can draw in between.
 @export("world_add_blocks")
-pub fn add_blocks(mut w: World, data: [u16], from: u32) -> u32 needs { Gpu } {
-    let r = Reader { at: from.to_u64() }
-    let points: Vec<math.Vec2> = []
-    let corners: Vec<u16> = []
-    for i in 0..BLOCKS_MOST {
-        if w.blocks[i].buffer != 0 { continue }
-        let (at, box) = read_blocks(mut r, data, mut corners, mut points)
-        let buffer = create("createBuffer", "{\"size\":${corners.len() * 2},\"usage\":$VERTEX_USAGE}")
-        Gpu.write_words(buffer, corners)
-        w.blocks[i] = Blocks { box, buffer, at }
-        return if r.at < data.len() { r.at.to_u32() } else { 0 }
+pub fn add_blocks(mut world: World, words: [u16], first_word: u32) -> u32 needs { Gpu }
+{
+    let reader = Reader { position: first_word.to_u64() }
+    let outline: Vec<math.Vec2> = []
+    let vertex_words: Vec<u16> = []
+    for slot in 0..k_block_tile_capacity
+    {
+        if world.block_tiles[slot].vertex_buffer != 0
+        {
+            continue
+        }
+        let (tile_number, bounds) = read_block_tile(mut reader, words, mut vertex_words, mut outline)
+        let vertex_buffer = create("createBuffer", "{\"size\":${vertex_words.len() * k_bytes_per_word},\"usage\":$k_vertex_buffer_usage}")
+        Gpu.write_words(vertex_buffer, vertex_words)
+        world.block_tiles[slot] = BlockTile { bounds, vertex_buffer, tile_number }
+        if reader.position < words.len()
+        {
+            return reader.position.to_u32()
+        }
+        return 0
     }
     0
 }
 
-fn draw_blocks(r: Resources, blocks: [Blocks], sides: [math.Vec4; 5]) needs { Gpu } {
-    Gpu.set_pipeline(r.pipelines.blocks)
-    for b in blocks {
-        if b.buffer == 0 { break }
-        if !b.box.in_view(sides) { continue }
-        Gpu.set_vertex_buffer(0, b.buffer)
-        Gpu.draw(b.box.parts[0].count, 1, 0, b.at)
+fn draw_block_tiles(resources: Resources, block_tiles: [BlockTile], planes: [math.Vec4; 5]) needs { Gpu }
+{
+    Gpu.set_pipeline(resources.pipelines.blocks)
+    for block_tile in block_tiles
+    {
+        if block_tile.vertex_buffer == 0
+        {
+            break
+        }
+        if !block_tile.bounds.is_in_view(planes)
+        {
+            continue
+        }
+        Gpu.set_vertex_buffer(0, block_tile.vertex_buffer)
+        Gpu.draw(block_tile.bounds.ranges[0].vertex_count, 1, 0, block_tile.tile_number)
     }
 }

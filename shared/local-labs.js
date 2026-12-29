@@ -1,23 +1,30 @@
-(function loadLocalLabs() {
+(function load_local_labs()
+{
 	"use strict";
 
-	const loopbackHosts = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
-	if (!loopbackHosts.has(window.location.hostname)) {
+	const k_max_lab_columns = 3;
+	const loopback_hosts = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+	if (!loopback_hosts.has(window.location.hostname))
+	{
 		return;
 	}
 
-	function readLab(entry) {
-		if (!entry || typeof entry !== "object") {
+	function read_lab(entry)
+	{
+		if (!entry || typeof entry !== "object")
+		{
 			return undefined;
 		}
 
 		const fields = ["title", "kicker", "summary", "url", "displayNumber"];
-		if (fields.some((field) => typeof entry[field] !== "string" || !entry[field].trim())) {
+		if (fields.some((field) => typeof entry[field] !== "string" || !entry[field].trim()))
+		{
 			return undefined;
 		}
 
 		const url = new URL(entry.url, window.location.origin);
-		if (url.origin !== window.location.origin || !url.pathname.startsWith("/lab/")) {
+		if (url.origin !== window.location.origin || !url.pathname.startsWith("/lab/"))
+		{
 			return undefined;
 		}
 
@@ -26,14 +33,15 @@
 			kicker: entry.kicker.trim(),
 			summary: entry.summary.trim(),
 			url: `${url.pathname}${url.search}${url.hash}`,
-			displayNumber: entry.displayNumber.trim()
+			display_number: entry.displayNumber.trim()
 		};
 	}
 
-	function createCard(lab) {
+	function create_card(lab)
+	{
 		const card = document.createElement("a");
 		card.className = "post-card";
-		card.dataset.number = lab.displayNumber;
+		card.dataset.number = lab.display_number;
 		card.href = lab.url;
 
 		const kicker = document.createElement("span");
@@ -53,47 +61,57 @@
 		return card;
 	}
 
-	function renderLocalLabs() {
+	function render_local_labs()
+	{
 		const section = document.querySelector("#local-labs");
 		const grid = section?.querySelector("[data-local-lab-grid]");
-		if (!section || !grid) {
+		if (!section || !grid)
+		{
 			return;
 		}
 
 		fetch("/lab/labs.json", { cache: "no-store" })
-			.then((response) => {
-				if (!response.ok) {
+			.then((response) =>
+			{
+				if (!response.ok)
+				{
 					throw new Error(`Lab manifest request failed with ${response.status}.`);
 				}
 				return response.json();
 			})
-			.then((entries) => {
-				if (!Array.isArray(entries)) {
+			.then((entries) =>
+			{
+				if (!Array.isArray(entries))
+				{
 					return;
 				}
 
-				const labs = entries.map(readLab).filter(Boolean);
-				if (!labs.length) {
+				const labs = entries.map(read_lab).filter(Boolean);
+				if (!labs.length)
+				{
 					return;
 				}
 
-				grid.style.setProperty("--local-lab-columns", Math.min(labs.length, 3));
-				grid.replaceChildren(...labs.map(createCard));
+				grid.style.setProperty("--local-lab-columns", Math.min(labs.length, k_max_lab_columns));
+				grid.replaceChildren(...labs.map(create_card));
 				section.hidden = false;
 			})
-			.catch(() => {
+			.catch(() =>
+			{
 				section.hidden = true;
 			});
 	}
 
 	const options = window.markdeepOptions || {};
-	const previousOnLoad = options.onLoad;
-	options.onLoad = function showLocalLabs() {
-		if (typeof previousOnLoad === "function") {
-			previousOnLoad();
+	const previous_on_load = options.onLoad;
+	options.onLoad = function show_local_labs()
+	{
+		if (typeof previous_on_load === "function")
+		{
+			previous_on_load();
 		}
 
-		renderLocalLabs();
+		render_local_labs();
 	};
 	window.markdeepOptions = options;
 })();

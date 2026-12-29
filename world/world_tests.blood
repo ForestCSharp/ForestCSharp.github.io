@@ -1,272 +1,423 @@
 namespace world
 
-fn read_city() -> Vec<u16> needs { std.sys.Fs } fails { std.sys.IoError } {
+fn read_city_words() -> Vec<u16> needs { std.sys.Fs } fails { std.sys.IoError }
+{
     let bytes = std.sys.Fs.read("city.bin")?
     let words: Vec<u16> = Vec.with_capacity(bytes.len() / 2)
-    for i in 0..bytes.len() / 2 { words.push(bytes[2 * i].to_u16() | (bytes[2 * i + 1].to_u16() << 8)) }
+    for word_index in 0..bytes.len() / 2
+    {
+        words.push(bytes[2 * word_index].to_u16() | (bytes[2 * word_index + 1].to_u16() << 8))
+    }
     words
 }
 
-fn empty_grid() -> Vec<f32> { Vec.filled(GRID_WIDTH * GRID_DEPTH, 0.0f32) }
-
-/// A repeatable number in 0..1.
-fn chance(seed: u64, i: u64) -> f32 {
-    (std.rand.splitmix_word(seed, i) % 65536).to_f32() / 65536.0
+fn empty_height_grid() -> Vec<f32>
+{
+    Vec.filled(k_grid_columns * k_grid_rows, 0.0f32)
 }
 
-test "real buildings stand where they should, as tall as they should" {
-    provide { std.sys.Host } {
-        let city = read_city()?
-        let grid = empty_grid()
-        let (m, fine) = build_city(city, mut grid)
-        let count = city[0].to_u32() + city[1].to_u32() * 65536
-        let total = m.vertices() + fine.vertices()
-        assert total > count && total < count + ADDED.to_u32()
-        // Sears, Hancock's masts, St. Regis, Aon, Trump's spire, the Board of Trade, and open water.
-        let expected: [(f32, f32, f32); 7] = [
-            (-912.0, 681.0, 527.0), (157.7, -1536.0, 457.0), (601.0, -252.0, 363.0), (285.0, -31.0, 346.0),
-            (-119.0, -442.0, 423.0), (-604.0, 814.0, 184.0), (2500.0, 0.0, -3.0),
-        ]
-        for (x, z, height) in expected {
-            let found = height_near(grid, x, z) - STREET_LEVEL
-            assert std.f32.abs(found - height) < 6.0
-        }
-        // Grant Park is full of trees and has no buildings to speak of.
-        let trees: u64 = 0
-        for row in 0..50u64 {
-            for col in 0..30u64 {
-                let h = height_at(grid, 150.0f32 + col.to_f32() * CELL, 900.0f32 + row.to_f32() * CELL) - STREET_LEVEL
-                if h > 5.0 && h < 15.0 { trees += 1 }
-            }
-        }
-        assert trees > 150
-    }
+const k_test_random_steps: u64 = 65536
+
+fn test_random(seed: u64, index: u64) -> f32
+{
+    random_fraction(seed, index, k_test_random_steps)
 }
 
-test "every label is on screen at the start, in landscape and portrait" {
-    for aspect in [2.2f32, 1.6, 1.0, 0.46] {
-        let w = start_view(NO_GPU)
-        w.aspect = aspect
-        for p in PLACES {
-            let .Some(at) = w.project(label_point(p)) else { assert false; return }
-            assert at.x > 0.12 && at.x < 0.88
-            assert at.y > 0.1 && at.y < 0.6
-        }
-    }
+fn is_near(actual: f32, expected: f32, tolerance: f32) -> bool
+{
+    std.f32.abs(actual - expected) < tolerance
 }
 
-test "a drag turns the view the way it goes, so the scene slides the other way" {
-    let w = start_view(NO_GPU)
-    let target = label_point(PLACES[REGIS_PLACE])
-    let .Some(before) = w.project(target) else { assert false; return }
-    look(mut w, 0.1, 0.05)
-    let .Some(after) = w.project(target) else { assert false; return }
-    assert std.f32.abs(after.x - before.x + 0.1) < 0.02
-    assert std.f32.abs(after.y - before.y + 0.05) < 0.02
-}
+test "real buildings stand where they should, as tall as they should"
+{
+    provide { std.sys.Host }
+    {
+        let city_words = read_city_words()?
+        let height_grid = empty_height_grid()
+        let (mesh, fine_mesh) = build_city(city_words, mut height_grid)
+        let file_vertex_count = city_words[0].to_u32() + city_words[1].to_u32() * k_word_range.to_u32()
+        let total_vertex_count = mesh.vertex_count() + fine_mesh.vertex_count()
+        assert total_vertex_count > file_vertex_count && total_vertex_count < file_vertex_count + k_added_vertex_capacity.to_u32()
 
-test "each landmark can be picked from the start, but not through another tower" {
-    provide { std.sys.Host } {
-        let grid = empty_grid()
-        let _ = build_city(read_city()?, mut grid)
-        let w = start_view(NO_GPU)
-        for i in 0..3u64 {
-            let p = PLACES[i]
-            let .Some(at) = w.project(v3(p.x, p.height * 0.9, p.z)) else { assert false; return }
-            assert w.pick(grid, at.x, at.y) == i.to_i32()
+        let sears = (-912.0f32, 681.0f32, 527.0f32)
+        let hancock_masts = (157.7f32, -1536.0f32, 457.0f32)
+        let st_regis = (601.0f32, -252.0f32, 363.0f32)
+        let aon = (285.0f32, -31.0f32, 346.0f32)
+        let trump_spire = (-119.0f32, -442.0f32, 423.0f32)
+        let board_of_trade = (-604.0f32, 814.0f32, 184.0f32)
+        let open_water = (2500.0f32, 0.0f32, -3.0f32)
+        for (x, z, expected_height) in [sears, hancock_masts, st_regis, aon, trump_spire, board_of_trade, open_water]
+        {
+            assert is_near(tallest_nearby(height_grid, x, z) - k_street_level_meters, expected_height, 6.0)
         }
-        assert w.pick(grid, 0.5, 0.05) == -1
-        // The Loop hides the foot of the Sears Tower from the lake.
-        let sears = PLACES[SEARS_PLACE]
-        let .Some(foot) = w.project(v3(sears.x, 20.0, sears.z)) else { assert false; return }
-        assert w.pick(grid, foot.x, foot.y) != SEARS_PLACE.to_i32()
-    }
-}
 
-test "free flight never enters a building, and flights to landmarks go round them" {
-    provide { std.sys.Host } {
-        let grid = empty_grid()
-        let _ = build_city(read_city()?, mut grid)
-        for p in PLACES {
-            let (eye, _, _) = arrival(p)
-            assert is_clear(grid, eye)
-        }
-        let over: u64 = 0
-        for run in 0..300u64 {
-            let w = start_view(NO_GPU)
-            w.eye = v3(1500.0f32 - 2500.0 * chance(1, run), 700.0, 1500.0f32 - 3500.0 * chance(2, run))
-            w.pitch = -0.5
-            for i in 0..400u64 {
-                w.yaw += (chance(500 + run, i) - 0.5) * 0.6
-                w.pitch = std.f32.clamp(w.pitch + (chance(900 + run, i) - 0.52) * 0.3, -1.2, 0.6)
-                w.move_by(grid, 0.05, 1.0, 0.0, 0.0, 3.0)
-                assert is_clear(grid, w.eye)
-            }
-            for place in 0..3u32 {
-                let f = w
-                f.fly(grid, place)
-                if f.flight.cruise > 0.0 { over += 1 }
-                let arrivals: u64 = 0
-                while f.flight.length > 0.0 {
-                    if f.fly_on(0.016) is .Some(at) {
-                        assert at == place
-                        arrivals += 1
-                    }
-                    assert f.eye.y > height_at(grid, f.eye.x, f.eye.z)
+        let grant_park_x: f32 = 150.0
+        let grant_park_z: f32 = 900.0
+        let grant_park_tree_cells: u64 = 0
+        for row in 0..50u64
+        {
+            for column in 0..30u64
+            {
+                let height = height_at(height_grid, grant_park_x + column.to_f32() * k_grid_cell_meters, grant_park_z + row.to_f32() * k_grid_cell_meters) - k_street_level_meters
+                if height > 5.0 && height < 15.0
+                {
+                    grant_park_tree_cells += 1
                 }
-                assert arrivals == 1
             }
         }
-        // Both kinds of flight were tried.
-        assert over > 0 && over < 900
+        assert grant_park_tree_cells > 150
     }
 }
 
-test "the frame matches the shader's uniform block" {
-    let w = start_view(NO_GPU)
-    assert w.frame_data(w.views()).len() == FRAME_FLOATS
-}
-
-test "the flythru comes in from farther out than the start and misses every building" {
-    provide { std.sys.Host } {
-        let grid = empty_grid()
-        let _ = build_city(read_city()?, mut grid)
-        let w = start_view(NO_GPU)
-        flythru(mut w, 0.0)
-        assert w.eye.x > START.x + 1000.0
-        let frames = (flythru_length() * 60.0).to_u64()
-        for i in 0..=frames {
-            flythru(mut w, i.to_f32() / 60.0)
-            assert w.eye.y > height_near(grid, w.eye.x, w.eye.z) + MARGIN
-        }
-    }
-}
-
-test "skipping tiles never hides a corner that is on screen" {
-    provide { std.sys.Host } {
-        let grid = empty_grid()
-        let (m, _) = build_city(read_city()?, mut grid)
-        let tiles: [Tile; 286] = [NO_TILE; 286]
-        let (order, counts) = by_run(m.data)
-        let from: u64 = 0
-        let run: Vec<f32> = []
-        for i in 0..TILE_COUNT * KINDS {
-            gather(m.data, order, from, counts[i].to_u64(), mut run, mut tiles[i / KINDS])
-            if counts[i] > 0 {
-                assert kind_of(m.data, order[from].to_u64()) == i % KINDS
+test "every label is on screen at the start, in landscape and portrait"
+{
+    for aspect_ratio in [2.2f32, 1.6, 1.0, 0.46]
+    {
+        let world = new_world(k_no_resources)
+        world.aspect_ratio = aspect_ratio
+        for place in k_places
+        {
+            let .Some(label_position) = world.project(label_point(place)) else
+            {
+                assert false
+                return
             }
-            from += counts[i].to_u64()
+            assert label_position.x > 0.12 && label_position.x < 0.88
+            assert label_position.y > 0.1 && label_position.y < 0.6
         }
-        // Every triangle is somewhere, once.
-        assert run.len() == m.data.len()
-        let on_screen: u64 = 0
-        for view in 0..40u64 {
-            let w = start_view(NO_GPU)
-            w.eye = v3(4000.0f32 - 6000.0 * chance(11, view), 10.0f32 + 700.0 * chance(12, view), 2500.0f32 - 5500.0 * chance(13, view))
-            w.yaw = chance(14, view) * std.f32.TAU
-            w.pitch = chance(15, view) - 0.7
-            let sides = sides_of(w.views().camera)
-            for k in 0..2000u64 {
-                let at = std.rand.splitmix_word(100 + view, k) % (m.data.len() / (3 * VERTEX_FLOATS)) * 3 * VERTEX_FLOATS
-                let .Some(p) = w.project(v3(m.data[at], m.data[at + 1], m.data[at + 2])) else { continue }
-                if p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0 { continue }
-                on_screen += 1
-                assert tiles[tile_of(m.data, at)].in_view(sides)
+    }
+}
+
+test "a drag turns the view the way it goes, so the scene slides the other way"
+{
+    let world = new_world(k_no_resources)
+    let target = label_point(k_places[k_regis_place])
+    let .Some(before) = world.project(target) else
+    {
+        assert false
+        return
+    }
+    look(mut world, 0.1, 0.05)
+    let .Some(after) = world.project(target) else
+    {
+        assert false
+        return
+    }
+    assert is_near(after.x - before.x, -0.1, 0.02)
+    assert is_near(after.y - before.y, -0.05, 0.02)
+}
+
+test "each landmark can be picked from the start, but not through another tower"
+{
+    provide { std.sys.Host }
+    {
+        let height_grid = empty_height_grid()
+        let _ = build_city(read_city_words()?, mut height_grid)
+        let world = new_world(k_no_resources)
+        for place_index in 0..k_place_count
+        {
+            let place = k_places[place_index]
+            let .Some(near_roof) = world.project(vec3(place.x, place.height * 0.9, place.z)) else
+            {
+                assert false
+                return
+            }
+            assert world.pick(height_grid, near_roof.x, near_roof.y) == place_index.to_i32()
+        }
+        assert world.pick(height_grid, 0.5, 0.05) == k_no_place
+        let sears = k_places[k_sears_place]
+        let .Some(hidden_foot) = world.project(vec3(sears.x, 20.0, sears.z)) else
+        {
+            assert false
+            return
+        }
+        assert world.pick(height_grid, hidden_foot.x, hidden_foot.y) != k_sears_place.to_i32()
+    }
+}
+
+test "free flight never enters a building, and flights to landmarks go round them"
+{
+    provide { std.sys.Host }
+    {
+        let height_grid = empty_height_grid()
+        let _ = build_city(read_city_words()?, mut height_grid)
+        for place in k_places
+        {
+            let (arrival_eye, _, _) = arrival_pose(place)
+            assert is_clear(height_grid, arrival_eye)
+        }
+        let run_count: u64 = 300
+        let cruise_count: u64 = 0
+        for run_index in 0..run_count
+        {
+            let world = new_world(k_no_resources)
+            world.eye = vec3(1500.0f32 - 2500.0 * test_random(1, run_index), 700.0, 1500.0f32 - 3500.0 * test_random(2, run_index))
+            world.pitch = -0.5
+            for step_index in 0..400u64
+            {
+                world.yaw += (test_random(500 + run_index, step_index) - 0.5) * 0.6
+                world.pitch = std.f32.clamp(world.pitch + (test_random(900 + run_index, step_index) - 0.52) * 0.3, -1.2, 0.6)
+                world.fly_freely(height_grid, 0.05, 1.0, 0.0, 0.0, 3.0)
+                assert is_clear(height_grid, world.eye)
+            }
+            for place_index in 0..k_place_count.to_u32()
+            {
+                let flying_world = world
+                flying_world.start_flight(height_grid, place_index)
+                if flying_world.flight.cruise_height > 0.0
+                {
+                    cruise_count += 1
+                }
+                let arrival_count: u64 = 0
+                while flying_world.is_in_flight()
+                {
+                    if flying_world.continue_flight(0.016) is .Some(arrived_place)
+                    {
+                        assert arrived_place == place_index
+                        arrival_count += 1
+                    }
+                    assert flying_world.eye.y > height_at(height_grid, flying_world.eye.x, flying_world.eye.z)
+                }
+                assert arrival_count == 1
             }
         }
-        assert on_screen > 5000
+        let has_tried_both_flight_kinds = cruise_count > 0 && cruise_count < run_count * k_place_count
+        assert has_tried_both_flight_kinds
     }
 }
 
-test "the Bean has its real size, stands on the plaza and has room to walk under" {
-    let grid = empty_grid()
-    let m = Mesh { data: [], trees: [], cars: [] }
-    bean(mut m, mut grid)
-    let (low, high) = (m.data[1], m.data[1])
-    for i in 0..m.data.len() / VERTEX_FLOATS {
-        low = std.f32.min(low, m.data[i * VERTEX_FLOATS + 1])
-        high = std.f32.max(high, m.data[i * VERTEX_FLOATS + 1])
+test "the shader and the engine agree on their shared layout"
+{
+    let world = new_world(k_no_resources)
+    assert world.frame_data(world.views()).len() == k_frame_float_count
+    let far_tree_first_vertex = k_near_tree_vertex_count + k_middle_tree_vertex_count
+    for shared_line in [
+        "const k_map_min_meters = vec2f($k_grid_min_x_meters, $k_grid_min_z_meters);",
+        "const k_map_size_meters = vec2f(${k_grid_columns.to_f32() * k_grid_cell_meters}, ${k_grid_rows.to_f32() * k_grid_cell_meters});",
+        "const k_street_level_meters = $k_street_level_meters;",
+        "const k_style_shift = ${k_style_shift}u;",
+        "const k_color_shift = ${k_color_shift}u;",
+        "const k_seed_mask = ${k_seed_mask}u;",
+        "const k_style_water = ${k_style_water}u;",
+        "const k_style_ground = ${k_style_ground}u;",
+        "const k_style_plain = ${k_style_plain}u;",
+        "const k_style_hancock = ${k_style_hancock}u;",
+        "const k_style_regis = ${k_style_regis}u;",
+        "const k_middle_tree_first_vertex = ${k_near_tree_vertex_count}u;",
+        "const k_far_tree_first_vertex = ${far_tree_first_vertex}u;",
+        "const k_openness_layer_count = ${k_openness_layer_count.to_f32()};",
+        "const k_block_tiles_per_row = ${k_block_tiles_per_row}u;",
+        "const k_block_tile_meters = $k_block_tile_size_meters;",
+        "const k_block_origin_offset_meters = ${k_block_spill_meters - k_block_grid_min_meters};",
+        "const k_block_ground_max_height_units = ${k_block_ground_max_decimeters}u;",
+        "const k_bean_position = vec3f(${k_bean_position.x}, ${k_bean_position.y}, ${k_bean_position.z});",
+        "const k_bean_half_size_meters = vec2f(${k_bean_half_size.x}, ${k_bean_half_size.y});",
+        "const k_bean_arch_height_meters = $k_bean_arch_height;",
+        "const k_bean_waist_height_meters = $k_bean_waist_height;",
+        "const k_bean_dome_height_meters = $k_bean_dome_height;",
+        "const k_bean_navel_height_meters = $k_bean_navel_height;",
+        "const k_bean_rim_fraction = $k_bean_rim_fraction;",
+        "const k_bean_curl_fraction = $k_bean_curl_fraction;",
+    ]
+    {
+        if !k_shader_source.contains(shared_line)
+        {
+            assert shared_line == "present in the shader"
+        }
     }
-    assert std.f32.abs(low - BEAN.y) < 0.01 && std.f32.abs(high - BEAN.y - 10.0) < 0.01
-    // The parts meet, and the arch clears the ground from east to west.
-    for i in 0..8u64 {
-        let turn = i.to_f32()
-        assert bean_point(1, turn, 1.0).sub(bean_point(2, turn, 0.0)).length() < 0.01
-        assert bean_point(2, turn, 1.0).sub(bean_point(3, turn, 0.0)).length() < 0.01
-    }
-    assert bean_point(2, 0.0, 1.0).y > BEAN.y + 3.6
-    assert !is_clear(grid, BEAN.add(v3(0.0, 8.0, 0.0)))
 }
 
-test "blocks unpack to where they stand" {
-    // One tile: a square with a fan for a roof, then a triangle with its own faces.
-    let at: u16 = 30 * 64 + 33
-    let data: [u16; 30] = [at, 51, 0, 2,
+test "fixed arrays have room for exactly what is counted"
+{
+    let world = new_world(k_no_resources)
+    assert world.tiles.len() == k_tile_count && k_oversized_tile == k_tile_columns * k_tile_rows
+    assert k_tile_count == k_oversized_tile + 1
+    assert world.block_tiles.len() == k_block_tile_capacity
+    assert k_empty_tile.ranges.len() == k_kind_count && k_no_pipelines.city.len() == k_kind_count
+    assert k_places.len() == k_place_count && world.landmark_glow.len() == k_place_count
+    assert k_triangle_float_count == 3 * k_vertex_float_count
+}
+
+test "the flythru comes in from farther out than the start and misses every building"
+{
+    provide { std.sys.Host }
+    {
+        let height_grid = empty_height_grid()
+        let _ = build_city(read_city_words()?, mut height_grid)
+        let world = new_world(k_no_resources)
+        flythru(mut world, 0.0)
+        assert world.eye.x > k_start_eye.x + 1000.0
+        let frames_per_second: f32 = 60.0
+        let frame_count = (flythru_length() * frames_per_second).to_u64()
+        for frame_index in 0..=frame_count
+        {
+            flythru(mut world, frame_index.to_f32() / frames_per_second)
+            assert world.eye.y > tallest_nearby(height_grid, world.eye.x, world.eye.z) + k_roof_clearance_meters
+        }
+    }
+}
+
+test "skipping tiles never hides a corner that is on screen"
+{
+    provide { std.sys.Host }
+    {
+        let height_grid = empty_height_grid()
+        let (mesh, _) = build_city(read_city_words()?, mut height_grid)
+        let tiles: [Tile; 286] = [k_empty_tile; 286]
+        let (triangle_order, range_counts) = sort_triangles_by_range(mesh.vertex_data)
+        let next_triangle: u64 = 0
+        let sorted_data: Vec<f32> = []
+        for range_index in 0..k_tile_count * k_kind_count
+        {
+            let triangle_count = range_counts[range_index].to_u64()
+            append_triangles(mesh.vertex_data, triangle_order, next_triangle, triangle_count, mut sorted_data, mut tiles[range_index / k_kind_count])
+            if triangle_count > 0
+            {
+                assert triangle_kind(mesh.vertex_data, triangle_order[next_triangle].to_u64()) == range_index % k_kind_count
+            }
+            next_triangle += triangle_count
+        }
+        assert sorted_data.len() == mesh.vertex_data.len()
+        let on_screen_count: u64 = 0
+        for view_index in 0..40u64
+        {
+            let world = new_world(k_no_resources)
+            world.eye = vec3(4000.0f32 - 6000.0 * test_random(11, view_index), 10.0f32 + 700.0 * test_random(12, view_index), 2500.0f32 - 5500.0 * test_random(13, view_index))
+            world.yaw = test_random(14, view_index) * std.f32.TAU
+            world.pitch = test_random(15, view_index) - 0.7
+            let planes = view_planes(world.views().camera)
+            for sample_index in 0..2000u64
+            {
+                let first_float = std.rand.splitmix_word(100 + view_index, sample_index) % (mesh.vertex_data.len() / k_triangle_float_count) * k_triangle_float_count
+                let .Some(screen_position) = world.project(vertex_position(mesh.vertex_data, first_float)) else
+                {
+                    continue
+                }
+                if screen_position.x < 0.0 || screen_position.x > 1.0 || screen_position.y < 0.0 || screen_position.y > 1.0
+                {
+                    continue
+                }
+                on_screen_count += 1
+                assert tiles[triangle_tile(mesh.vertex_data, first_float)].is_in_view(planes)
+            }
+        }
+        assert on_screen_count > 5000
+    }
+}
+
+test "the Bean has its real size, stands on the plaza and has room to walk under"
+{
+    let height_grid = empty_height_grid()
+    let mesh = Mesh { vertex_data: [], trees: [], cars: [] }
+    add_bean(mut mesh, mut height_grid)
+    let lowest = std.f32.MAX
+    let highest = -std.f32.MAX
+    for vertex_index in 0..mesh.vertex_data.len() / k_vertex_float_count
+    {
+        let position = vertex_position(mesh.vertex_data, vertex_index * k_vertex_float_count)
+        lowest = std.f32.min(lowest, position.y)
+        highest = std.f32.max(highest, position.y)
+    }
+    assert is_near(lowest, k_bean_position.y, 0.01)
+    assert is_near(highest, k_bean_position.y + k_bean_height, 0.01)
+    for turn_index in 0..8u64
+    {
+        let turn = turn_index.to_f32()
+        assert bean_point(k_bean_dome_part, turn, 1.0).sub(bean_point(k_bean_curl_part, turn, 0.0)).length() < 0.01
+        assert bean_point(k_bean_curl_part, turn, 1.0).sub(bean_point(k_bean_hollow_part, turn, 0.0)).length() < 0.01
+    }
+    let east_arch = bean_point(k_bean_curl_part, 0.0, 1.0)
+    assert east_arch.y > k_bean_position.y + 3.6
+    assert !is_clear(height_grid, k_bean_position.add(vec3(0.0, 8.0, 0.0)))
+}
+
+test "blocks unpack to where they stand"
+{
+    let tile_one_east_two_north: u16 = 30 * 64 + 33
+    let words: [u16; 30] = [tile_one_east_two_north, 51, 0, 2,
         4, 130, 5, 1, 1250, 1250, 25, 0, 0, 25, 65511, 0,
         3, 230, 6, 0, 0, 100, 25, 0, 0, 25, 1, 0, 1, 2]
-    let r = Reader { at: 0 }
-    let out: Vec<u16> = []
-    let points: Vec<math.Vec2> = []
-    let (number, box) = read_blocks(mut r, data, mut out, mut points)
-    assert number == at.to_u32() && r.at == 30
-    assert out.len() == 51 * 4 && box.parts[0].count == 51
-    // The first corner is at its tile's corner, 1 km east and 2 km north of the origin.
-    assert out[0] == 10000 && out[1] == 10000
-    assert std.f32.abs(box.low.x - 1000.0) < 0.1 && std.f32.abs(box.low.z + 2000.0) < 0.1
-    assert std.f32.abs(box.high.x - 1010.0) < 0.1 && std.f32.abs(box.high.y - 23.0) < 0.1
-    // Roofs have the top bit set, walls do not.
-    assert out[3] == 5 && out[24 * 4 + 3] == 5 + 32768 && out[24 * 4 + 2] == 130
-    // Ground is a roof without walls.
-    data[1] = 27
-    data[5] = 31
-    r.at = 0
-    out.clear()
-    let (_, flat) = read_blocks(mut r, data, mut out, mut points)
-    assert out.len() == (6 + 21) * 4 && flat.parts[0].count == 27 && out[2] == 31
+    let reader = Reader { position: 0 }
+    let vertex_words: Vec<u16> = []
+    let outline: Vec<math.Vec2> = []
+    let (tile_number, bounds) = read_block_tile(mut reader, words, mut vertex_words, mut outline)
+    assert tile_number == tile_one_east_two_north.to_u32() && reader.position == words.len()
+    assert vertex_words.len() == 51 * k_block_vertex_word_count && bounds.ranges[0].vertex_count == 51
+    assert vertex_words[0] == 10000 && vertex_words[1] == 10000
+    assert is_near(bounds.low_corner.x, 1000.0, 0.1) && is_near(bounds.low_corner.z, -2000.0, 0.1)
+    assert is_near(bounds.high_corner.x, 1010.0, 0.1) && is_near(bounds.high_corner.y, 23.0, 0.1)
+
+    let first_wall_color = vertex_words[3].to_u64()
+    let first_roof_word = 24 * k_block_vertex_word_count
+    assert first_wall_color == 5
+    assert vertex_words[first_roof_word + 3].to_u64() == 5 + k_block_roof_flag && vertex_words[first_roof_word + 2] == 130
+
+    let ground_height: u16 = 31
+    words[1] = 27
+    words[5] = ground_height
+    reader.position = 0
+    vertex_words.clear()
+    let (_, ground_bounds) = read_block_tile(mut reader, words, mut vertex_words, mut outline)
+    assert vertex_words.len() == (6 + 21) * k_block_vertex_word_count
+    assert ground_bounds.ranges[0].vertex_count == 27 && vertex_words[2] == ground_height
 }
 
-/// Run for `seconds` on a device that needs `cost` seconds a frame at full resolution, of which
-/// `fixed` does not depend on it, behind a display that refreshes 60 times a second.
-fn run_pace(mut p: Pace, seconds: f32, cost: f32, fixed: f32) {
-    let t: f32 = 0.0
-    while t < seconds {
-        let scale = SCALES[p.level.to_u64()]
-        let took = fixed + (cost - fixed) * scale * scale
-        let dt = std.f32.max(std.f32.ceil(took * 60.0 - 0.01), 1.0) / 60.0
-        p.note(dt)
-        t += dt
+const k_display_refresh_hertz: f32 = 60.0
+const k_refresh_rounding_slack: f32 = 0.01
+
+fn simulate_device(mut pace: Pace, seconds: f32, full_scale_frame_seconds: f32, fixed_frame_seconds: f32)
+{
+    let elapsed_seconds: f32 = 0.0
+    while elapsed_seconds < seconds
+    {
+        let scale = k_resolution_scales[pace.scale_level.to_u64()]
+        let render_seconds = fixed_frame_seconds + (full_scale_frame_seconds - fixed_frame_seconds) * scale * scale
+        let delta_time = std.f32.max(std.f32.ceil(render_seconds * k_display_refresh_hertz - k_refresh_rounding_slack), 1.0) / k_display_refresh_hertz
+        pace.note_frame(delta_time)
+        elapsed_seconds += delta_time
     }
 }
 
-test "resolution follows what the device can draw" {
-    // Fast enough: never touched, not by a hitch or a spell in the background either.
-    let p = NEW_PACE
-    run_pace(mut p, 20.0, 0.008, 0.001)
-    p.note(0.2)
-    p.note(90.0)
-    run_pace(mut p, 20.0, 0.008, 0.001)
-    assert p.level == 0
+test "a fast device keeps full resolution through a hitch and a spell in the background"
+{
+    let pace = k_new_pace
+    simulate_device(mut pace, 20.0, 0.008, 0.001)
+    pace.note_frame(0.2)
+    pace.note_frame(90.0)
+    simulate_device(mut pace, 20.0, 0.008, 0.001)
+    assert pace.scale_level == 0
+}
 
-    // Too many pixels: down one step, and it seldom looks up from there.
-    run_pace(mut p, 5.0, 0.028, 0.001)
-    assert p.level == 1
-    let blurs: u32 = 0
-    for _ in 0..600u64 {
-        let before = p.level
-        run_pace(mut p, 1.0, 0.028, 0.001)
-        if p.level < before { blurs += 1 }
+test "a slow device drops one step and seldom tries a higher one"
+{
+    let pace = k_new_pace
+    simulate_device(mut pace, 5.0, 0.028, 0.001)
+    assert pace.scale_level == 1
+    let retry_count: u32 = 0
+    for _ in 0..600u64
+    {
+        let previous_level = pace.scale_level
+        simulate_device(mut pace, 1.0, 0.028, 0.001)
+        if pace.scale_level < previous_level
+        {
+            retry_count += 1
+        }
     }
-    assert blurs >= 1 && blurs <= 8
+    assert retry_count >= 1 && retry_count <= 8
+}
 
-    // Far too many: all the way down, and back up once the load is gone.
-    p = NEW_PACE
-    run_pace(mut p, 10.0, 0.060, 0.001)
-    assert p.level == 2
-    run_pace(mut p, 60.0, 0.008, 0.001)
-    assert p.level == 0
+test "a very slow device drops to the bottom and recovers once the load is gone"
+{
+    let pace = k_new_pace
+    simulate_device(mut pace, 10.0, 0.060, 0.001)
+    assert pace.scale_level == 2
+    simulate_device(mut pace, 60.0, 0.008, 0.001)
+    assert pace.scale_level == 0
+}
 
-    // Held to 30 a second by something else: full resolution, not a blur for nothing.
-    p = NEW_PACE
-    run_pace(mut p, 20.0, 0.033, 0.033)
-    assert p.level == 0 && p.rest > 0.0
+test "a device held back by something other than pixels stays at full resolution"
+{
+    let pace = k_new_pace
+    simulate_device(mut pace, 20.0, 0.033, 0.033)
+    assert pace.scale_level == 0 && pace.rest_seconds > 0.0
 }

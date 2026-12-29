@@ -1,1 +1,1 @@
-import "./cg-demo.js?v=20260826u";
+import "./cg-demo.js?v=20261229a";
