@@ -104,6 +104,9 @@ fn Pace.lower_scale(mut pace: Pace, mean_frame_seconds: f32)
 @export("world_pace")
 pub fn pace(mut world: World, delta_time: f32) -> f32
 {
-    world.pace.note_frame(delta_time)
+    if !world.is_settling()
+    {
+        world.pace.note_frame(delta_time)
+    }
     k_resolution_scales[world.pace.scale_level.to_u64()]
 }

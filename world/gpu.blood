@@ -463,7 +463,8 @@ fn draw_city_kind(tiles: [Tile], visible_tiles: [(u32, f32)], kind: u64, min_dis
         {
             continue
         }
-        let range = tiles[tile_index.to_u64()].ranges[kind]
+        let tile = tiles[tile_index.to_u64()]
+        let range = tile.ranges[kind]
         let vertex_count = range.vertex_count
         if tile_distance < k_fine_detail_distance_meters
         {
@@ -471,7 +472,7 @@ fn draw_city_kind(tiles: [Tile], visible_tiles: [(u32, f32)], kind: u64, min_dis
         }
         if vertex_count > 0
         {
-            Gpu.draw(vertex_count, 1, range.first_vertex, 0)
+            Gpu.draw(vertex_count, 1, range.first_vertex, tile.arrival_milliseconds)
         }
     }
 }

@@ -2,6 +2,7 @@ namespace world
 
 const k_block_tile_size_meters: f32 = 1000.0
 const k_block_tiles_per_row: u32 = 64
+const k_block_tile_number_range: u32 = 4096
 const k_block_grid_min_meters: f32 = -32000.0
 const k_block_spill_meters: f32 = 500.0
 const k_block_file_step_meters: f32 = 0.4
@@ -20,10 +21,10 @@ pub struct BlockTile
 {
     bounds: Tile
     vertex_buffer: u32
-    tile_number: u32
+    arrival_and_tile: u32
 }
 
-const k_empty_block_tile: BlockTile = BlockTile { bounds: k_empty_tile, vertex_buffer: 0, tile_number: 0 }
+const k_empty_block_tile: BlockTile = BlockTile { bounds: k_empty_tile, vertex_buffer: 0, arrival_and_tile: 0 }
 
 fn push_block_vertex(mut vertex_words: Vec<u16>, plan_position: math.Vec2, height_decimeters: u64, color: u64)
 {
@@ -111,7 +112,7 @@ pub fn add_blocks(mut world: World, words: [u16], first_word: u32) -> u32 needs 
         let (tile_number, bounds) = read_block_tile(mut reader, words, mut vertex_words, mut outline)
         let vertex_buffer = create("createBuffer", "{\"size\":${vertex_words.len() * k_bytes_per_word},\"usage\":$k_vertex_buffer_usage}")
         Gpu.write_words(vertex_buffer, vertex_words)
-        world.block_tiles[slot] = BlockTile { bounds, vertex_buffer, tile_number }
+        world.block_tiles[slot] = BlockTile { bounds, vertex_buffer, arrival_and_tile: world.arrival_ticks() * k_block_tile_number_range + tile_number }
         if reader.position < words.len()
         {
             return reader.position.to_u32()
@@ -135,6 +136,6 @@ fn draw_block_tiles(resources: Resources, block_tiles: [BlockTile], planes: [mat
             continue
         }
         Gpu.set_vertex_buffer(0, block_tile.vertex_buffer)
-        Gpu.draw(block_tile.bounds.ranges[0].vertex_count, 1, 0, block_tile.tile_number)
+        Gpu.draw(block_tile.bounds.ranges[0].vertex_count, 1, 0, block_tile.arrival_and_tile)
     }
 }

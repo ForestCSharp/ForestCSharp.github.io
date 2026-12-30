@@ -230,6 +230,10 @@ test "the shader and the engine agree on their shared layout"
         "const k_far_tree_first_vertex = ${far_tree_first_vertex}u;",
         "const k_openness_layer_count = ${k_openness_layer_count.to_f32()};",
         "const k_block_tiles_per_row = ${k_block_tiles_per_row}u;",
+        "const k_block_tile_number_range = ${k_block_tile_number_range}u;",
+        "const k_skyline_min_top_meters = $k_skyline_min_top_meters;",
+        "const k_milliseconds_per_second = $k_milliseconds_per_second;",
+        "const k_arrival_ticks_per_second = $k_arrival_ticks_per_second;",
         "const k_block_tile_meters = $k_block_tile_size_meters;",
         "const k_block_origin_offset_meters = ${k_block_spill_meters - k_block_grid_min_meters};",
         "const k_block_ground_max_height_units = ${k_block_ground_max_decimeters}u;",
@@ -364,14 +368,49 @@ test "the skyline file reserves room for the whole city, and not much more"
     }
 }
 
+fn count_lakefront_trees(tiles: [(u64, Mesh)]) -> u64
+{
+    let tree_count: u64 = 0
+    for (_, mesh) in tiles
+    {
+        for tree_index in 0..mesh.trees.len() / k_instance_float_count
+        {
+            if mesh.trees[tree_index * k_instance_float_count] > k_skyline_trees_min_x_meters
+            {
+                tree_count += 1
+            }
+        }
+    }
+    tree_count
+}
+
+test "the opening settles, sooner when hurried, and late tiles get time to rise"
+{
+    let world = new_world(k_no_resources)
+    let hurried_world = world
+    hurried_world.hurry_opening()
+    for _ in 0..20u64
+    {
+        world.advance_rise(0.1)
+        hurried_world.advance_rise(0.1)
+    }
+    assert world.is_settling() && !hurried_world.is_settling()
+    assert is_near(world.arrival_seconds(), 2.0, 0.01) && world.arrival_ticks() >= 19
+    world.finish_rise()
+    assert !world.is_settling() && world.arrival_ticks() == 0
+    let cars: [f32; 8] = [-500.0, 0.0, 1.0, 0.25, 500.0, 0.0, 1.0, 0.25]
+    mark_late_arrivals(mut cars, k_skyline_trees_min_x_meters, 12)
+    assert cars[3] == 12.25 && cars[7] == 0.25
+}
+
 test "the skyline has every landmark at its final height"
 {
     provide { std.sys.Host }
     {
         let skyline_grid = empty_height_grid()
-        let _ = build_skyline(mut skyline_grid)?
+        let skyline_tiles = build_skyline(mut skyline_grid)?
         let city_grid = empty_height_grid()
-        let _ = build_whole_city(mut city_grid)?
+        let city_tiles = build_whole_city(mut city_grid)?
         for place in k_places
         {
             assert tallest_nearby(skyline_grid, place.x, place.z) == tallest_nearby(city_grid, place.x, place.z)
@@ -379,7 +418,9 @@ test "the skyline has every landmark at its final height"
         for cell_index in 0..city_grid.len()
         {
             assert skyline_grid[cell_index] <= city_grid[cell_index]
+            assert city_grid[cell_index] < k_skyline_min_top_meters || skyline_grid[cell_index] == city_grid[cell_index]
         }
+        assert count_lakefront_trees(skyline_tiles) == count_lakefront_trees(city_tiles)
     }
 }
 

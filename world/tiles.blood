@@ -39,9 +39,10 @@ pub struct Tile
     tree_count: u32
     first_car: u32
     car_count: u32
+    arrival_milliseconds: u32
 }
 
-const k_empty_tile: Tile = Tile { low_corner: math.Vec3 { x: 1.0e9, y: 1.0e9, z: 1.0e9 }, high_corner: math.Vec3 { x: -1.0e9, y: -1.0e9, z: -1.0e9 }, ranges: [k_empty_draw_range; 4], first_tree: 0, tree_count: 0, first_car: 0, car_count: 0 }
+const k_empty_tile: Tile = Tile { low_corner: math.Vec3 { x: 1.0e9, y: 1.0e9, z: 1.0e9 }, high_corner: math.Vec3 { x: -1.0e9, y: -1.0e9, z: -1.0e9 }, ranges: [k_empty_draw_range; 4], first_tree: 0, tree_count: 0, first_car: 0, car_count: 0, arrival_milliseconds: 0 }
 
 fn min_of_three(first: f32, second: f32, third: f32) -> f32
 {

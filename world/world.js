@@ -11,11 +11,11 @@ const k_tile_budget_milliseconds = 5;
 const k_allocation_alignment = 16;
 const k_max_pixel_ratio = 2;
 const k_min_pixel_ratio = 0.7;
-const k_wasm_url = "/world/world.wasm?v=20261229c";
-const k_skyline_url = "/world/skyline.bin.gz?v=20261229c";
-const k_city_url = "/world/city.bin.gz?v=20261229c";
-const k_ring_url = "/world/ring.bin.gz?v=20261229c";
-const k_page_style_url = "/world/page.css?v=20261229c";
+const k_wasm_url = "/world/world.wasm?v=20261230a";
+const k_skyline_url = "/world/skyline.bin.gz?v=20261230a";
+const k_city_url = "/world/city.bin.gz?v=20261230a";
+const k_ring_url = "/world/ring.bin.gz?v=20261230a";
+const k_page_style_url = "/world/page.css?v=20261230a";
 
 const canvas = document.querySelector("#world");
 const labels = k_places.map((name) => document.querySelector(`[data-place="${name}"]`));

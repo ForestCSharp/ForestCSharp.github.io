@@ -125,6 +125,23 @@ nav a:hover
 	border: 1px solid var(--line);
 }
 
+@media (prefers-reduced-motion: no-preference)
+{
+	.label
+	{
+		animation: label-pop 0.25s ease-out;
+	}
+}
+
+@keyframes label-pop
+{
+	from
+	{
+		opacity: 0;
+		scale: 0.8;
+	}
+}
+
 .label small
 {
 	display: block;

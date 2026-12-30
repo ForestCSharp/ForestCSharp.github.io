@@ -31,7 +31,11 @@ pub struct World
     flight: Flight
     pace: Pace
     city_fill: CityFill
-    tiles_since_shadows: u32
+    build_seconds: f32
+    settled_seconds: f32
+    shadows_drawn_seconds: f32
+    is_hurried: u32
+    skips_rise: u32
     next_openness_layer: u32
     tiles: [Tile; 289]
     block_tiles: [BlockTile; 200]
@@ -353,7 +357,7 @@ fn World.frame_data(world: World, views: Views) -> Vec<f32>
     push_matrix(mut frame_data, views.near_light)
     push_vec4(mut frame_data, world.eye, world.time_seconds)
     push_vec4(mut frame_data, camera.right.scale(camera.tan_half_width), views.plain_wall_distance)
-    push_vec4(mut frame_data, camera.up.scale(camera.tan_half_height), 0.0)
+    push_vec4(mut frame_data, camera.up.scale(camera.tan_half_height), world.build_seconds)
     push_vec4(mut frame_data, camera.forward, 0.0)
     push_vec4(mut frame_data, k_sun_dir.normalize_or_zero(), 0.0)
     push_vec4(mut frame_data, vec3(world.landmark_glow[0], world.landmark_glow[1], world.landmark_glow[2]), 0.0)
@@ -379,7 +383,11 @@ fn new_world(gpu: Resources) -> World
         flight: k_no_flight
         pace: k_new_pace
         city_fill: k_empty_fill
-        tiles_since_shadows: 0
+        build_seconds: 0.0
+        settled_seconds: k_opening_seconds
+        shadows_drawn_seconds: 0.0
+        is_hurried: 0
+        skips_rise: 0
         next_openness_layer: k_openness_layer_count
         tiles: [k_empty_tile; 289]
         block_tiles: [k_empty_block_tile; 200]
@@ -428,7 +436,6 @@ pub fn init(mut world: World, mut height_grid: [f32], skyline_words: [u16]) need
     }
 }
 
-const k_tiles_per_shadow_refresh: u32 = 60
 const k_rescue_height_meters: f32 = 1.0
 
 fn World.lift_out_of_buildings(mut world: World, height_grid: [f32])
@@ -440,27 +447,95 @@ fn World.lift_out_of_buildings(mut world: World, height_grid: [f32])
     }
 }
 
+const k_opening_seconds: f32 = 4.5
+const k_late_rise_seconds: f32 = 1.2
+const k_hurry_rate: f32 = 4.0
+const k_shadow_refresh_seconds: f32 = 0.15
+const k_first_label_seconds: f32 = 3.2
+const k_label_interval_seconds: f32 = 0.12
+const k_skyline_min_top_meters: f32 = 25.0
+const k_skyline_trees_min_x_meters: f32 = -100.0
+const k_milliseconds_per_second: f32 = 1000.0
+const k_arrival_ticks_per_second: f32 = 10.0
+
+fn World.arrival_seconds(world: World) -> f32
+{
+    if world.skips_rise == 1
+    {
+        return 0.0
+    }
+    world.build_seconds
+}
+
+fn World.arrival_ticks(world: World) -> u32
+{
+    (world.arrival_seconds() * k_arrival_ticks_per_second).to_u32()
+}
+
+fn mark_late_arrivals(mut instance_data: [f32], skyline_min_x: f32, arrival_ticks: u32)
+{
+    for instance_index in 0..instance_data.len() / k_instance_float_count
+    {
+        let first_float = instance_index * k_instance_float_count
+        let is_in_skyline = instance_data[first_float] > skyline_min_x
+        if !is_in_skyline
+        {
+            instance_data[first_float + k_instance_float_count - 1] += arrival_ticks.to_f32()
+        }
+    }
+}
+
+fn World.is_settling(world: World) -> bool
+{
+    world.build_seconds < world.settled_seconds
+}
+
+fn World.hurry_opening(mut world: World)
+{
+    world.is_hurried = 1
+}
+
+fn World.finish_rise(mut world: World)
+{
+    world.skips_rise = 1
+    world.build_seconds = std.f32.max(world.build_seconds, world.settled_seconds)
+}
+
+fn World.advance_rise(mut world: World, delta_time: f32)
+{
+    let was_settling = world.is_settling()
+    let rate: f32 = if world.is_hurried == 1 && world.build_seconds < k_opening_seconds
+    {
+        k_hurry_rate
+    }
+    else
+    {
+        1.0
+    }
+    world.build_seconds += delta_time * rate
+    let are_shadows_old = world.build_seconds - world.shadows_drawn_seconds > k_shadow_refresh_seconds
+    if was_settling && (are_shadows_old || !world.is_settling())
+    {
+        world.has_shadows = 0
+        world.shadows_drawn_seconds = world.build_seconds
+    }
+}
+
 @export("world_add_city_tile")
 pub fn add_city_tile(mut world: World, mut height_grid: [f32], words: [u16]) needs { Gpu }
 {
     let reader = Reader { position: 0 }
     let (tile_index, mesh) = read_city_tile(mut reader, words, mut height_grid)
-    world.tiles[tile_index] = upload_tile(world.gpu, mut world.city_fill, mesh)
+    mark_late_arrivals(mut mesh.trees, k_skyline_trees_min_x_meters, world.arrival_ticks())
+    mark_late_arrivals(mut mesh.cars, std.f32.MAX, world.arrival_ticks())
+    let tile = upload_tile(world.gpu, mut world.city_fill, mesh)
+    tile.arrival_milliseconds = (world.arrival_seconds() * k_milliseconds_per_second).to_u32()
+    world.tiles[tile_index] = tile
+    world.settled_seconds = std.f32.max(world.settled_seconds, world.build_seconds + k_late_rise_seconds)
     if !world.is_in_flight()
     {
         world.lift_out_of_buildings(height_grid)
     }
-    world.tiles_since_shadows += 1
-    if world.tiles_since_shadows == k_tiles_per_shadow_refresh
-    {
-        world.redraw_shadows()
-    }
-}
-
-fn World.redraw_shadows(mut world: World)
-{
-    world.has_shadows = 0
-    world.tiles_since_shadows = 0
 }
 
 @export("world_finish_city")
@@ -468,7 +543,7 @@ pub fn finish_city(mut world: World) needs { Gpu }
 {
     bake_top_map(world.gpu, world.tiles)
     world.next_openness_layer = 0
-    world.redraw_shadows()
+    world.has_shadows = 0
 }
 
 @export("world_resize")
@@ -496,6 +571,7 @@ pub fn look(mut world: World, x_fraction: f32, y_fraction: f32)
     {
         return
     }
+    world.hurry_opening()
     let camera = world.camera()
     world.yaw += 2.0f32 * x_fraction * camera.tan_half_width
     world.pitch = std.f32.clamp(world.pitch - 2.0f32 * y_fraction * camera.tan_half_height, -k_max_pitch, k_max_pitch)
@@ -510,6 +586,7 @@ pub fn push(mut world: World, distance_meters: f32)
     {
         return
     }
+    world.hurry_opening()
     world.velocity = world.velocity.add(world.camera().forward.scale(distance_meters * k_velocity_ease_per_second))
     let speed = world.velocity.length()
     if speed > k_max_push_speed
@@ -536,6 +613,7 @@ pub fn travel(mut world: World, height_grid: [f32], place: u32)
 {
     if place.to_u64() < k_place_count
     {
+        world.hurry_opening()
         world.start_flight(height_grid, place)
     }
 }
@@ -587,6 +665,7 @@ pub fn flythru(mut world: World, seconds: f32)
     world.velocity = math.Vec3.ZERO
     world.flight.duration_seconds = 0.0
     world.time_seconds = seconds
+    world.finish_rise()
 }
 
 const k_max_delta_time_seconds: f32 = 0.1
@@ -631,6 +710,12 @@ fn World.place_labels(world: World) needs { Page }
 {
     for place_index in 0..k_place_count
     {
+        let has_appeared = world.build_seconds >= k_first_label_seconds + place_index.to_f32() * k_label_interval_seconds
+        if !has_appeared
+        {
+            Page.label(place_index.to_u32(), 0.0, 0.0, 0)
+            continue
+        }
         match world.project(label_point(k_places[place_index]))
         {
             .Some(screen_position) => Page.label(place_index.to_u32(), screen_position.x, screen_position.y, 1)
@@ -648,6 +733,15 @@ pub fn frame(mut world: World, height_grid: [f32], delta_time: f32, motion: f32,
     }
     let clamped_delta_time = std.f32.clamp(delta_time, 0.0, k_max_delta_time_seconds)
     world.time_seconds += clamped_delta_time * motion
+    if motion == 0.0
+    {
+        world.finish_rise()
+    }
+    if ahead != 0.0 || aside != 0.0 || rise != 0.0
+    {
+        world.hurry_opening()
+    }
+    world.advance_rise(clamped_delta_time)
     let arrived_place: Option<u32> = .None
     if world.is_in_flight()
     {

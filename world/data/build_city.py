@@ -342,7 +342,7 @@ class CityFile:
 
     def put_solid(self, shape, base, top, style, color, top_at=None, is_pointed=False):
         assert to_decimeters(top) != to_decimeters(k_street_level_meters), "level with the streets, so it would flicker through them"
-        if self.m_skyline and top >= k_skyline_min_top_meters:
+        if self.m_skyline and to_decimeters(top) >= to_decimeters(k_skyline_min_top_meters):
             self.m_skyline.put_solid(shape, base, top, style, color, top_at, is_pointed)
         for polygon in polygons_in(shape):
             middle = polygon.representative_point()

@@ -10,7 +10,7 @@ struct Frame
   near_light: mat4x4f,
   eye_and_seconds: vec4f,
   right_and_plain_distance: vec4f,
-  up: vec4f,
+  up_and_build_seconds: vec4f,
   forward: vec4f,
   sun_dir: vec4f,
   landmark_glow: vec4f,
@@ -417,18 +417,74 @@ struct CityVarying
   @location(3) @interpolate(flat) wall_top: f32,
 }
 
-@vertex fn far_shadow_vs(@location(0) world_position: vec3f) -> @builtin(position) vec4f
+const k_rise_first_start_seconds = 0.35;
+const k_rise_center_delay_seconds = 1.15;
+const k_rise_random_delay_seconds = 0.28;
+const k_rise_tallest_delay_seconds = 0.55;
+const k_rise_base_duration_seconds = 0.75;
+const k_rise_seconds_per_meter = 0.0026;
+const k_rise_tallest_meters = 530.0;
+const k_rise_regis_height_meters = 363.0;
+const k_rise_center_meters = vec2f(-400.0, -300.0);
+const k_rise_edge_distance_meters = 3500.0;
+const k_rise_random_height_meters = vec2f(25.0, 60.0);
+const k_rise_ground_top_meters = 3.2;
+const k_rise_buried_height_meters = 2.5;
+const k_skyline_min_top_meters = 25.0;
+const k_milliseconds_per_second = 1000.0;
+const k_arrival_ticks_per_second = 10.0;
+
+fn rise_progress(start_seconds: f32, height: f32) -> f32
 {
-  return frame.far_light * vec4f(world_position, 1.0);
+  let duration_seconds = k_rise_base_duration_seconds + height * k_rise_seconds_per_meter;
+  let remaining = 1.0 - clamp((frame.up_and_build_seconds.w - start_seconds) / duration_seconds, 0.0, 1.0);
+  return 1.0 - remaining * remaining * remaining * remaining;
 }
 
-@vertex fn near_shadow_vs(@location(0) world_position: vec3f) -> @builtin(position) vec4f
+fn opening_rise_start(plan_position: vec2f, height: f32, random_delay: f32) -> f32
 {
-  return frame.near_light * vec4f(world_position, 1.0);
+  let center_closeness = 1.0 - clamp(length(plan_position - k_rise_center_meters) / k_rise_edge_distance_meters, 0.0, 1.0);
+  return k_rise_first_start_seconds + k_rise_center_delay_seconds * center_closeness + random_delay + k_rise_tallest_delay_seconds * height / k_rise_tallest_meters;
 }
 
-@vertex fn scene_vs(@location(0) world_position: vec3f, @location(1) surface: vec3f) -> CityVarying
+fn risen_position(position: vec3f, paint: f32, arrival_milliseconds: u32) -> vec3f
 {
+  if (position.y <= k_rise_ground_top_meters)
+  {
+    return position;
+  }
+  let seed_fraction = f32(u32(paint) & k_seed_mask) / f32(k_seed_mask);
+  let random_delay = seed_fraction * k_rise_random_delay_seconds * (1.0 - smoothstep(k_rise_random_height_meters.x, k_rise_random_height_meters.y, position.y));
+  let rises_as_one = u32(paint) >> k_style_shift == k_style_regis;
+  let paced_height = select(position.y, k_rise_regis_height_meters, rises_as_one);
+  var start_seconds = opening_rise_start(position.xz, paced_height, random_delay);
+  if (paced_height < k_skyline_min_top_meters)
+  {
+    start_seconds = max(start_seconds, f32(arrival_milliseconds) / k_milliseconds_per_second + random_delay);
+  }
+  return vec3f(position.x, mix(k_rise_buried_height_meters, position.y, rise_progress(start_seconds, paced_height)), position.z);
+}
+
+fn instance_growth(instance: vec4f) -> f32
+{
+  let random_delay = fract(instance.w) * k_rise_random_delay_seconds;
+  let arrival_seconds = floor(instance.w) / k_arrival_ticks_per_second;
+  return rise_progress(max(opening_rise_start(instance.xy, 0.0, random_delay), arrival_seconds + random_delay), 0.0);
+}
+
+@vertex fn far_shadow_vs(@location(0) position: vec3f, @location(1) surface: vec3f, @builtin(instance_index) arrival_milliseconds: u32) -> @builtin(position) vec4f
+{
+  return frame.far_light * vec4f(risen_position(position, surface.x, arrival_milliseconds), 1.0);
+}
+
+@vertex fn near_shadow_vs(@location(0) position: vec3f, @location(1) surface: vec3f, @builtin(instance_index) arrival_milliseconds: u32) -> @builtin(position) vec4f
+{
+  return frame.near_light * vec4f(risen_position(position, surface.x, arrival_milliseconds), 1.0);
+}
+
+@vertex fn scene_vs(@location(0) position: vec3f, @location(1) surface: vec3f, @builtin(instance_index) arrival_milliseconds: u32) -> CityVarying
+{
+  let world_position = risen_position(position, surface.x, arrival_milliseconds);
   return CityVarying(frame.view_projection * vec4f(world_position, 1.0), world_position, u32(surface.x), surface.y, surface.z);
 }
 
@@ -508,6 +564,7 @@ const k_tree_normal_vertical_scale = 1.7;
 
 fn tree_point(vertex_index: u32, tree: vec4f) -> array<vec3f, 2>
 {
+  let tree_seed = fract(tree.w);
   let quad_corner = k_quad_corners[vertex_index % 6u];
   var side_count = k_near_tree_sides;
   var first_vertex = 0u;
@@ -523,7 +580,7 @@ fn tree_point(vertex_index: u32, tree: vec4f) -> array<vec3f, 2>
   }
   let face_index = (vertex_index - first_vertex) / 6u;
   let row = face_index / side_count + quad_corner.y;
-  let turn = f32((face_index % side_count + quad_corner.x) % side_count) / f32(side_count) * 2.0 * k_pi + tree.w * k_tree_seed_turn_radians;
+  let turn = f32((face_index % side_count + quad_corner.x) % side_count) / f32(side_count) * 2.0 * k_pi + tree_seed * k_tree_seed_turn_radians;
   var profile = k_near_tree_profile[row];
   if (side_count == k_middle_tree_sides)
   {
@@ -538,16 +595,16 @@ fn tree_point(vertex_index: u32, tree: vec4f) -> array<vec3f, 2>
   var local_position = outward * profile.y * tree.z * k_tree_crown_radius_meters + vec3f(0.0, profile.x * tree_height, 0.0);
   if (side_count == k_near_tree_sides && row > k_tree_crown_first_row)
   {
-    local_position += (vec3f(hash(vec2f(turn * k_tree_ruffle_seeds_a.x, tree.w * k_tree_ruffle_seeds_a.y)), hash(vec2f(f32(row), turn * k_tree_ruffle_seeds_a.z)), hash(vec2f(tree.w * k_tree_ruffle_seeds_a.w, turn * k_tree_ruffle_seed_b + f32(row)))) - 0.5) * tree.z * k_tree_ruffle_meters * (1.0 - step(k_tree_tip_row, f32(row)) * k_tree_tip_ruffle_reduction);
+    local_position += (vec3f(hash(vec2f(turn * k_tree_ruffle_seeds_a.x, tree_seed * k_tree_ruffle_seeds_a.y)), hash(vec2f(f32(row), turn * k_tree_ruffle_seeds_a.z)), hash(vec2f(tree_seed * k_tree_ruffle_seeds_a.w, turn * k_tree_ruffle_seed_b + f32(row)))) - 0.5) * tree.z * k_tree_ruffle_meters * (1.0 - step(k_tree_tip_row, f32(row)) * k_tree_tip_ruffle_reduction);
   }
   let normal = normalize(vec3f(outward.x * profile.y, (profile.x - k_tree_crown_center_fraction) * k_tree_normal_vertical_scale, outward.z * profile.y));
-  return array<vec3f, 2>(local_position + vec3f(tree.x, k_street_level_meters, tree.y), normal);
+  return array<vec3f, 2>(local_position * instance_growth(tree) + vec3f(tree.x, k_street_level_meters, tree.y), normal);
 }
 
 @vertex fn tree_vs(@builtin(vertex_index) vertex_index: u32, @location(0) tree: vec4f) -> TreeVarying
 {
   let position_and_normal = tree_point(vertex_index, tree);
-  return TreeVarying(frame.view_projection * vec4f(position_and_normal[0], 1.0), position_and_normal[0], position_and_normal[1], tree.w, (position_and_normal[0].y - k_street_level_meters) / (tree.z * k_tree_height_meters));
+  return TreeVarying(frame.view_projection * vec4f(position_and_normal[0], 1.0), position_and_normal[0], position_and_normal[1], fract(tree.w), (position_and_normal[0].y - k_street_level_meters) / (tree.z * k_tree_height_meters));
 }
 
 @vertex fn tree_far_vs(@builtin(vertex_index) vertex_index: u32, @location(0) tree: vec4f) -> @builtin(position) vec4f
@@ -1471,7 +1528,7 @@ fn water(world_position: vec3f, dir: vec3f, view_distance: f32) -> vec3f
   let seconds = frame.eye_and_seconds.w;
   var slope = vec2f(0.0);
   var hidden_slope_variance = 0.0;
-  let pixel_span = view_distance * length(frame.up.xyz) / k_reference_half_height_pixels / max(-dir.y, k_water_min_view_slant);
+  let pixel_span = view_distance * length(frame.up_and_build_seconds.xyz) / k_reference_half_height_pixels / max(-dir.y, k_water_min_view_slant);
   var wave_length = k_longest_wave_meters;
   var steepness = k_longest_wave_steepness;
   for (var wave_index = 0; wave_index < k_wave_count; wave_index++)
@@ -1795,10 +1852,11 @@ const k_car_street_height_meters = 3.05;
 
 @vertex fn car_vs(@builtin(vertex_index) vertex_index: u32, @location(0) car: vec4f) -> CarVarying
 {
+  let car_seed = fract(car.w);
   let quad_corner = k_car_quad_corners[vertex_index % 6u];
   let face_index = (vertex_index / 6u) % 5u;
   let is_cabin = f32(vertex_index / k_car_box_vertex_count);
-  let height_scale = 1.0 + k_tall_car_extra_height * step(k_tall_car_threshold, fract(car.w * k_tall_car_seed_scale));
+  let height_scale = 1.0 + k_tall_car_extra_height * step(k_tall_car_threshold, fract(car_seed * k_tall_car_seed_scale));
   var box_corner = vec3f(quad_corner.x, quad_corner.y, 1.0);
   if (face_index == 1u)
   {
@@ -1820,10 +1878,11 @@ const k_car_street_height_meters = 3.05;
   let high_size = mix(vec3f(k_car_body_high_meters.x, k_car_body_high_meters.y * height_scale, k_car_body_high_meters.z), vec3f(k_car_cabin_high_meters.x, k_car_cabin_high_meters.y * height_scale, k_car_cabin_high_meters.z + k_tall_car_cabin_lengthening.y * (height_scale - 1.0)), is_cabin);
   var position = vec3f(box_corner.x * mix(low_size.x, high_size.x, box_corner.y), mix(low_size.y, high_size.y, box_corner.y), box_corner.z * mix(low_size.z, high_size.z, box_corner.y) - is_cabin * k_car_cabin_setback_meters);
   let car_position = position;
+  position *= instance_growth(car);
   let heading_sin = sin(car.z);
   let heading_cos = cos(car.z);
   position = vec3f(position.x * heading_cos + position.z * heading_sin + car.x, position.y + k_car_street_height_meters, position.z * heading_cos - position.x * heading_sin + car.y);
-  return CarVarying(frame.view_projection * vec4f(position, 1.0), position, car.w, is_cabin, car_position);
+  return CarVarying(frame.view_projection * vec4f(position, 1.0), position, car_seed, is_cabin, car_position);
 }
 
 const k_car_color_seed_scale = 7.0;
@@ -1922,6 +1981,7 @@ struct BlockVarying
 }
 
 const k_block_tiles_per_row = 64u;
+const k_block_tile_number_range = 4096u;
 const k_block_tile_meters = 1000.0;
 const k_block_origin_offset_meters = 32500.0;
 const k_block_plan_unit_meters = 0.05;
@@ -1930,10 +1990,17 @@ const k_block_ground_max_height_units = 40u;
 const k_block_dark_gravel_albedo = vec3f(0.17, 0.155, 0.14);
 const k_block_light_gravel_albedo = vec3f(0.34, 0.32, 0.29);
 
-@vertex fn block_vs(@location(0) corner: vec4u, @builtin(instance_index) tile_index: u32) -> BlockVarying
+@vertex fn block_vs(@location(0) corner: vec4u, @builtin(instance_index) arrival_and_tile: u32) -> BlockVarying
 {
+  let tile_index = arrival_and_tile % k_block_tile_number_range;
+  let arrival_seconds = f32(arrival_and_tile / k_block_tile_number_range) / k_arrival_ticks_per_second;
   let tile_origin = vec2f(f32(tile_index % k_block_tiles_per_row), f32(tile_index / k_block_tiles_per_row)) * k_block_tile_meters - k_block_origin_offset_meters;
-  let world_position = vec3f(tile_origin.x + f32(corner.x) * k_block_plan_unit_meters, f32(corner.z) * k_block_height_unit_meters, tile_origin.y + f32(corner.y) * k_block_plan_unit_meters);
+  let final_position = vec3f(tile_origin.x + f32(corner.x) * k_block_plan_unit_meters, f32(corner.z) * k_block_height_unit_meters, tile_origin.y + f32(corner.y) * k_block_plan_unit_meters);
+  var world_position = final_position;
+  if (corner.z > k_block_ground_max_height_units)
+  {
+    world_position.y = mix(k_rise_buried_height_meters, final_position.y, rise_progress(arrival_seconds, final_position.y));
+  }
   let tint = paint_tint((corner.w & k_color_mask) << k_color_shift);
   var albedo = tint;
   let is_roof = corner.w > k_color_mask && corner.z > k_block_ground_max_height_units;
@@ -1963,7 +2030,7 @@ const k_block_openness = 0.8;
   if (is_wall)
   {
     let along = select(input.world_position.x, input.world_position.z, abs(normal.x) > abs(normal.z));
-    let pixel_size = view_distance * length(frame.up.xyz) / k_reference_half_height_pixels;
+    let pixel_size = view_distance * length(frame.up_and_build_seconds.xyz) / k_reference_half_height_pixels;
     albedo = mix(albedo, k_block_window_albedo, k_block_window_opacity * stripes(along / k_block_window_spacing_meters.x, pixel_size / k_block_window_spacing_meters.x, k_block_window_fraction) * stripes(input.world_position.y / k_block_window_spacing_meters.y, pixel_size / k_block_window_spacing_meters.y, k_block_window_fraction));
   }
   return vec4f(hazed(albedo * diffuse_light(input.world_position, normal, k_block_openness, sun_visibility), dir, view_distance), 1.0);
@@ -1972,7 +2039,7 @@ const k_block_openness = 0.8;
 @vertex fn backdrop_vs(@builtin(vertex_index) vertex_index: u32) -> BackdropVarying
 {
   let clip_xy = vec2f(f32(vertex_index & 1u) * 4.0 - 1.0, f32(vertex_index >> 1u) * 4.0 - 1.0);
-  return BackdropVarying(vec4f(clip_xy, 0.0, 1.0), frame.forward.xyz + frame.right_and_plain_distance.xyz * clip_xy.x + frame.up.xyz * clip_xy.y);
+  return BackdropVarying(vec4f(clip_xy, 0.0, 1.0), frame.forward.xyz + frame.right_and_plain_distance.xyz * clip_xy.x + frame.up_and_build_seconds.xyz * clip_xy.y);
 }
 
 const k_visible_sun_gain = 40.0;
