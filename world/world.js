@@ -1,9 +1,11 @@
 const k_places = ["resume", "blog", "about"];
 const k_no_place = -1;
+const k_control_keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"];
 const k_bytes_per_float = 4;
 const k_bytes_per_word = 2;
 const k_bytes_per_megabyte = 2 ** 20;
 const k_milliseconds_per_second = 1000;
+const k_seconds_per_minute = 60;
 const k_vertices_per_triangle = 3;
 const k_million = 1e6;
 const k_label_margin_pixels = 8;
@@ -11,17 +13,17 @@ const k_tile_budget_milliseconds = 5;
 const k_allocation_alignment = 16;
 const k_max_pixel_ratio = 2;
 const k_min_pixel_ratio = 0.7;
-const k_wasm_url = "/world/world.wasm?v=20261230a";
-const k_skyline_url = "/world/skyline.bin.gz?v=20261230a";
-const k_city_url = "/world/city.bin.gz?v=20261230a";
-const k_ring_url = "/world/ring.bin.gz?v=20261230a";
-const k_page_style_url = "/world/page.css?v=20261230a";
+const k_wasm_url = "/world/world.wasm?v=20261230i";
+const k_skyline_url = "/world/skyline.bin.gz?v=20261230i";
+const k_city_url = "/world/city.bin.gz?v=20261230i";
+const k_ring_url = "/world/ring.bin.gz?v=20261230i";
+const k_page_style_url = "/world/page.css?v=20261230i";
 
 const canvas = document.querySelector("#world");
 const labels = k_places.map((name) => document.querySelector(`[data-place="${name}"]`));
 const popup = document.querySelector("#page");
 const stats_panel = document.querySelector("#stats");
-const reduced_motion = matchMedia("(prefers-reduced-motion: reduce)");
+const has_mouse = matchMedia("(pointer: fine)");
 const page_parameters = new URLSearchParams(location.search);
 
 async function open_unzipped_stream(url)
@@ -227,17 +229,11 @@ async function start()
 		use_words(address, bytes.length / k_bytes_per_word);
 		wasm.blood_free(address, bytes.length);
 	};
-	with_words_in_wasm(skyline, (address, word_count) => wasm.world_init(world, ...height_grid_slice, address, word_count));
+	with_words_in_wasm(skyline, (address, word_count) => wasm.world_init(world, ...height_grid_slice, address, word_count, Number(has_mouse.matches)));
 
-	const travel = (place) =>
-	{
-		if (reduced_motion.matches)
-		{
-			open_page(labels[place].href);
-			return;
-		}
-		wasm.world_travel(world, ...height_grid_slice, place);
-	};
+	wasm.world_set_day_length(world, Number(page_parameters.get("day")) * k_seconds_per_minute);
+
+	const travel = (place) => wasm.world_travel(world, ...height_grid_slice, place);
 	const held_keys = listen_for_input(wasm, world, height_grid_slice, travel);
 
 	const max_canvas_size = device.limits.maxTextureDimension2D;
@@ -285,7 +281,7 @@ async function start()
 			draw_at(seconds)
 			{
 				wasm.world_flythru(world, seconds);
-				wasm.world_frame(world, ...height_grid_slice, 0, 0, 0, 0, 0, 1);
+				wasm.world_frame(world, ...height_grid_slice, 0, 0, 0, 0, 1);
 				return latest_pass_times;
 			},
 			wait_until_idle()
@@ -297,6 +293,7 @@ async function start()
 		skipped_entry_points = [];
 	}
 
+	const update_clock = listen_to_clock(wasm, world);
 	const k_boost_speed = 4;
 	const axis_from_keys = (...key_codes) => Number(!popup.open && key_codes.some((key_code) => held_keys.has(key_code)));
 	let previous_time = performance.now();
@@ -305,11 +302,15 @@ async function start()
 		const cpu_start_time = performance.now();
 		const delta_seconds = (now - previous_time) / k_milliseconds_per_second;
 		resize_canvas(wasm.world_pace(world, delta_seconds));
+		update_clock();
+		if (popup.open)
+		{
+			wasm.world_note_visitor(world);
+		}
 		wasm.world_frame(
 			world,
 			...height_grid_slice,
 			delta_seconds,
-			reduced_motion.matches ? 0 : 1,
 			axis_from_keys("KeyW", "ArrowUp") - axis_from_keys("KeyS", "ArrowDown"),
 			axis_from_keys("KeyD", "ArrowRight") - axis_from_keys("KeyA", "ArrowLeft"),
 			axis_from_keys("KeyE", "Space") - axis_from_keys("KeyQ"),
@@ -468,7 +469,7 @@ async function run_flythru_benchmark(benchmark)
 	stats.show_report(format_flythru_report(result));
 }
 
-const k_bytes_per_pixel = { rgba16float: 8, depth32float: 4, rgba8unorm: 4, depth16unorm: 2 };
+const k_bytes_per_pixel = { rgba16float: 8, depth32float: 4, rgba8unorm: 4, depth16unorm: 2, r8unorm: 1 };
 
 function resource_bytes({ size, format, sampleCount: sample_count = 1 })
 {
@@ -486,7 +487,7 @@ function format_megabytes(byte_count)
 	return `${(byte_count / k_bytes_per_megabyte).toFixed(0)} MB`;
 }
 
-const k_max_timed_passes = 8;
+const k_max_timed_passes = 12;
 const k_timestamps_per_pass = 2;
 const k_bytes_per_timestamp = 8;
 const k_bytes_per_pass = k_timestamps_per_pass * k_bytes_per_timestamp;
@@ -517,7 +518,7 @@ function measure_passes_without_overlap(pass_names, timestamps)
 		const pass_start = timestamps[pass_index * k_timestamps_per_pass];
 		const pass_end = timestamps[pass_index * k_timestamps_per_pass + 1];
 		const counted_start = pass_start > previous_end ? pass_start : previous_end;
-		pass_times[pass_name] = Math.max(milliseconds_between(counted_start, pass_end), 0);
+		pass_times[pass_name] = (pass_times[pass_name] ?? 0) + Math.max(milliseconds_between(counted_start, pass_end), 0);
 		previous_end = pass_end > previous_end ? pass_end : previous_end;
 	});
 	const first_start = timestamps.filter((_, timestamp_index) => timestamp_index % k_timestamps_per_pass === 0).sort()[0];
@@ -697,6 +698,7 @@ function listen_for_look_and_pick(wasm, world, height_grid_slice, travel)
 		}
 		drag = { x: event.clientX, y: event.clientY, traveled_pixels: 0 };
 		canvas.setPointerCapture(event.pointerId);
+		wasm.world_hold_view(world);
 	});
 	canvas.addEventListener("pointermove", (event) =>
 	{
@@ -726,10 +728,13 @@ function listen_for_look_and_pick(wasm, world, height_grid_slice, travel)
 			}
 		}
 		drag = null;
+		wasm.world_release_view(world);
 	});
 	const cancel_drag = () =>
 	{
 		drag = null;
+		wasm.world_hold_view(world);
+		wasm.world_release_view(world);
 	};
 	canvas.addEventListener("pointercancel", cancel_drag);
 	return cancel_drag;
@@ -792,16 +797,147 @@ function listen_to_links(wasm, world, travel)
 	}
 }
 
+const k_milliseconds_per_hour = 3600 * k_milliseconds_per_second;
+const k_hours_per_day = 24;
+const k_minutes_per_hour = 60;
+const k_seconds_per_hour = 3600;
+const k_real_time_refresh_milliseconds = 1000;
+const k_noon_on_first_day_of_2000 = Date.UTC(2000, 0, 1, 12);
+const k_chicago_clock = new Intl.DateTimeFormat("en-US", { timeZone: "America/Chicago", hourCycle: "h23", hour: "numeric", minute: "numeric", second: "numeric" });
+
+function chicago_hour(time)
+{
+	const { hour, minute, second } = Object.fromEntries(k_chicago_clock.formatToParts(time).map(({ type, value }) => [type, Number(value)]));
+	return hour + minute / k_minutes_per_hour + second / k_seconds_per_hour;
+}
+
+function format_hour(clock_hour)
+{
+	const total_minutes = Math.floor(clock_hour * k_minutes_per_hour);
+	const hour = Math.floor(total_minutes / k_minutes_per_hour) % k_hours_per_day;
+	const minute = String(total_minutes % k_minutes_per_hour).padStart(2, "0");
+	return `${hour % 12 || 12}:${minute} ${hour < 12 ? "am" : "pm"}`;
+}
+
+function listen_to_clock(wasm, world)
+{
+	const ruler = document.querySelector("#hour-ruler");
+	const readout = document.querySelector(".clock output");
+	const play_button = document.querySelector("#play-pause");
+	const real_time_button = document.querySelector("#real-time");
+	let is_dragging = false;
+	let is_paused = false;
+	let is_real_time = false;
+	let next_real_time_refresh = 0;
+
+	const set_real_time = (should_follow) =>
+	{
+		is_real_time = should_follow;
+		next_real_time_refresh = 0;
+		real_time_button.setAttribute("aria-pressed", should_follow);
+	};
+	const hold_or_release_day = () =>
+	{
+		if (is_paused)
+		{
+			wasm.world_hold_clock_hour(world, wasm.world_clock_hour(world));
+		}
+		else
+		{
+			wasm.world_release_day(world);
+		}
+	};
+	const set_paused = (should_pause) =>
+	{
+		is_paused = should_pause;
+		play_button.closest(".clock").classList.toggle("is-paused", should_pause);
+		play_button.setAttribute("aria-label", should_pause ? "Play the day" : "Pause the day");
+		hold_or_release_day();
+	};
+	const let_go = () =>
+	{
+		if (is_dragging)
+		{
+			is_dragging = false;
+			hold_or_release_day();
+		}
+	};
+	const on_button_click = (button, action) =>
+	{
+		button.addEventListener("click", (event) =>
+		{
+			action();
+			const is_pointer_click = event.detail > 0;
+			if (is_pointer_click)
+			{
+				button.blur();
+			}
+		});
+	};
+	ruler.addEventListener("input", () =>
+	{
+		is_dragging = true;
+		set_real_time(false);
+		wasm.world_hold_clock_hour(world, ruler.valueAsNumber);
+	});
+	ruler.addEventListener("change", let_go);
+	for (const event_type of ["pointerup", "pointercancel"])
+	{
+		ruler.addEventListener(event_type, () =>
+		{
+			let_go();
+			ruler.blur();
+		});
+	}
+	on_button_click(play_button, () =>
+	{
+		set_real_time(false);
+		set_paused(!is_paused);
+	});
+	on_button_click(real_time_button, () =>
+	{
+		set_paused(false);
+		set_real_time(!is_real_time);
+	});
+
+	return function update_clock()
+	{
+		const now = Date.now();
+		if (is_real_time && now >= next_real_time_refresh)
+		{
+			next_real_time_refresh = now + k_real_time_refresh_milliseconds;
+			const days_since_2000 = (now - k_noon_on_first_day_of_2000) / (k_milliseconds_per_hour * k_hours_per_day);
+			wasm.world_hold_real_time(world, days_since_2000, (now / k_milliseconds_per_hour) % k_hours_per_day, chicago_hour(now));
+		}
+		const clock_hour = wasm.world_clock_hour(world);
+		if (!is_dragging)
+		{
+			ruler.value = clock_hour;
+		}
+		const time_text = format_hour(clock_hour);
+		if (readout.value !== time_text)
+		{
+			readout.value = time_text;
+			ruler.setAttribute("aria-valuetext", time_text);
+		}
+	};
+}
+
 function listen_for_input(wasm, world, height_grid_slice, travel)
 {
 	const cancel_drag = listen_for_look_and_pick(wasm, world, height_grid_slice, travel);
 	listen_for_push(wasm, world, cancel_drag);
 	listen_to_links(wasm, world, travel);
+	for (const event_type of ["pointermove", "pointerdown", "wheel", "keydown", "focusin"])
+	{
+		addEventListener(event_type, () => wasm.world_note_visitor(world), { capture: true, passive: true });
+	}
 
 	const held_keys = new Set();
 	addEventListener("keydown", (event) =>
 	{
-		if (!has_modifier_key(event))
+		const is_for_control = event.target.matches?.(".clock input, .clock button") && k_control_keys.includes(event.code);
+		if (!has_modifier_key(event) && !is_for_control)
 		{
 			held_keys.add(event.code);
 		}

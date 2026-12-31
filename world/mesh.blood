@@ -30,9 +30,10 @@ struct Mesh
     fine_vertex_data: Vec<f32>
     trees: Vec<f32>
     cars: Vec<f32>
+    lamps: Vec<f32>
 }
 
-const k_empty_mesh: Mesh = Mesh { vertex_data: [], fine_vertex_data: [], trees: [], cars: [] }
+const k_empty_mesh: Mesh = Mesh { vertex_data: [], fine_vertex_data: [], trees: [], cars: [], lamps: [] }
 
 fn pack_paint(style: u32, color: u32, seed: u32) -> f32
 {

@@ -64,8 +64,7 @@ a:focus-visible
 	opacity: 1;
 }
 
-header,
-.hint
+header
 {
 	position: relative;
 	pointer-events: none;
@@ -123,14 +122,7 @@ nav a:hover
 	text-decoration: none;
 	background: rgba(13, 17, 16, 0.72);
 	border: 1px solid var(--line);
-}
-
-@media (prefers-reduced-motion: no-preference)
-{
-	.label
-	{
-		animation: label-pop 0.25s ease-out;
-	}
+	animation: label-pop 0.25s ease-out;
 }
 
 @keyframes label-pop
@@ -167,19 +159,176 @@ nav a:hover
 }
 
 .label[hidden],
-body:not(.is-live) :is(.label, .hint)
+body:not(.is-live) :is(.label, footer)
 {
 	display: none;
 }
 
-.hint
+footer
 {
 	position: fixed;
 	right: 0;
 	bottom: clamp(16px, 3vw, 32px);
 	left: 0;
-	margin: 0;
+	display: grid;
+	justify-items: center;
+	gap: 14px;
 	padding: 0 18px;
+	pointer-events: none;
+}
+
+.clock
+{
+	display: flex;
+	align-items: center;
+	gap: 10px 16px;
+	width: min(620px, 100%);
+	padding: 8px 14px;
+	background: rgba(13, 17, 16, 0.72);
+	border: 1px solid var(--line);
+	pointer-events: auto;
+}
+
+.clock output
+{
+	min-width: 8ch;
+	text-align: right;
+	white-space: nowrap;
+}
+
+.ruler
+{
+	--needle: 3px;
+	flex: 1;
+	min-width: 0;
+	font-size: 0.72rem;
+}
+
+.ruler div
+{
+	display: grid;
+	grid-template-columns: 1fr 2fr 2fr 2fr 1fr;
+	color: var(--ink-soft);
+	line-height: 1.2;
+	text-align: center;
+	white-space: nowrap;
+	pointer-events: none;
+}
+
+.ruler span:first-child
+{
+	text-align: left;
+}
+
+.ruler span:last-child
+{
+	text-align: right;
+}
+
+.ruler input
+{
+	display: block;
+	width: 100%;
+	height: 26px;
+	margin: 0;
+	appearance: none;
+	-webkit-appearance: none;
+	background:
+		linear-gradient(to right, var(--ink) 1px, transparent 1px) calc(var(--needle) / 2) 100% / calc((100% - var(--needle)) / 4) 14px repeat-x,
+		linear-gradient(to right, var(--line) 1px, transparent 1px) calc(var(--needle) / 2) 100% / calc((100% - var(--needle)) / 24) 8px repeat-x;
+	cursor: ew-resize;
+	touch-action: none;
+}
+
+.ruler input::-webkit-slider-thumb
+{
+	appearance: none;
+	-webkit-appearance: none;
+	width: var(--needle);
+	height: 26px;
+	background: #ffb35c;
+	border: 0;
+	border-radius: 0;
+}
+
+.ruler input::-moz-range-thumb
+{
+	width: var(--needle);
+	height: 26px;
+	background: #ffb35c;
+	border: 0;
+	border-radius: 0;
+}
+
+.clock button
+{
+	padding: 6px 12px;
+	font: inherit;
+	color: var(--ink);
+	white-space: nowrap;
+	background: none;
+	border: 1px solid var(--line);
+	cursor: pointer;
+}
+
+.clock button:is(:hover, [aria-pressed="true"])
+{
+	background: var(--ink);
+	color: var(--page);
+}
+
+.clock svg
+{
+	display: block;
+	width: 12px;
+	height: 1.6em;
+	fill: currentColor;
+}
+
+.clock:not(.is-paused) .play-icon,
+.clock.is-paused .pause-icon
+{
+	display: none;
+}
+
+.clock :is(input, button):focus-visible
+{
+	outline: 2px solid var(--ink);
+	outline-offset: 4px;
+}
+
+@media (max-width: 520px)
+{
+	.clock
+	{
+		flex-wrap: wrap;
+		justify-content: space-between;
+	}
+
+	.clock output
+	{
+		flex: 1;
+		text-align: left;
+	}
+
+	.ruler
+	{
+		order: 1;
+		flex-basis: 100%;
+	}
+}
+
+@media (pointer: coarse)
+{
+	.ruler input
+	{
+		height: 40px;
+	}
+}
+
+.hint
+{
+	margin: 0;
 	color: var(--ink-soft);
 	text-align: center;
 	text-shadow: 0 1px 6px var(--page);
@@ -207,7 +356,7 @@ body:not(.is-live) :is(.label, .hint)
 	flex-direction: column;
 }
 
-body:has(#page[open]) :is(header, .hint, .label)
+body:has(#page[open]) :is(header, footer, .label)
 {
 	opacity: 0;
 }
@@ -295,19 +444,6 @@ body:has(#page[open]) :is(header, .hint, .label)
 	#page
 	{
 		background: var(--page);
-	}
-}
-
-@media (prefers-reduced-motion: reduce)
-{
-	#page iframe.is-loaded
-	{
-		transition: none;
-	}
-
-	#world
-	{
-		transition: none;
 	}
 }
 

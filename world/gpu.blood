@@ -47,8 +47,12 @@ const k_top_map_width: u32 = 1800
 const k_top_map_height: u32 = 2304
 const k_openness_texel_ratio: u32 = 4
 const k_openness_layer_count: u32 = 20
-const k_sky_map_width: u32 = 2560
-const k_sky_map_height: u32 = 640
+const k_cloud_map_width: u32 = 2560
+const k_cloud_map_height: u32 = 640
+const k_cloud_refresh_layer_count: u32 = 32
+const k_steps_per_cloud_layer: u32 = 4
+const k_clear_sky_map_width: u32 = 128
+const k_clear_sky_map_height: u32 = 64
 const k_ambient_map_width: u32 = 64
 const k_ambient_map_height: u32 = 32
 const k_soft_sky_map_width: u32 = 256
@@ -61,6 +65,12 @@ const k_middle_tree_vertex_count: u32 = 120
 const k_far_tree_vertex_count: u32 = 72
 const k_car_vertex_count: u32 = 60
 const k_fullscreen_vertex_count: u32 = 3
+const k_quad_vertex_count: u32 = 6
+const k_lamp_post_vertex_count: u32 = 54
+const k_car_glow_vertex_count: u32 = 36
+const k_far_car_glow_vertex_count: u32 = 24
+const k_lamp_map_width: u32 = 3600
+const k_lamp_map_height: u32 = 4608
 
 @repr(C)
 @derive(Copy)
@@ -81,6 +91,10 @@ pub struct Pipelines
     present: u32
     top_map: u32
     openness: u32
+    clouds: u32
+    clear_sky: u32
+    ambient: u32
+    soft_sky: u32
 }
 
 @repr(C)
@@ -104,6 +118,35 @@ pub struct Targets
 
 @repr(C)
 @derive(Copy)
+pub struct SkyMaps
+{
+    clouds_view: u32
+    clear_view: u32
+    ambient_view: u32
+    soft_view: u32
+    sampled_group: u32
+    clear_group: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct NightLights
+{
+    lamp_map_view: u32
+    lamp_instances: u32
+    lamp_pools: u32
+    lamp_posts: u32
+    lamp_glow: u32
+    car_glow: u32
+}
+
+fn NightLights.has_lamps(night_lights: NightLights) -> bool
+{
+    night_lights.lamp_instances != 0
+}
+
+@repr(C)
+@derive(Copy)
 pub struct Resources
 {
     pipelines: Pipelines
@@ -121,7 +164,9 @@ pub struct Resources
     height_map_group: u32
     baked_group: u32
     post_layout: u32
-    linear_sampler: u32
+    clamped_sampler: u32
+    sky: SkyMaps
+    night_lights: NightLights
 }
 
 fn attribute_json(location: u32, offset_bytes: u32, format: str) -> str
@@ -172,6 +217,7 @@ fn group_entry_json(binding: u32, resource: u32) -> str
 const k_unlimited_distance_meters: f32 = 1.0e10
 const k_hdr_target_json: str = "{\"format\":\"rgba16float\"}"
 const k_rgba8_target_json: str = "{\"format\":\"rgba8unorm\"}"
+const k_additive_blend_json: str = "\"blend\":{\"color\":{\"srcFactor\":\"one\",\"dstFactor\":\"one\"},\"alpha\":{\"srcFactor\":\"one\",\"dstFactor\":\"one\"}}"
 const k_canvas_target_json: str = "{\"format\":\"bgra8unorm\"}"
 const k_depth_texture_json: str = "\"texture\":{\"sampleType\":\"depth\"}"
 const k_color_texture_json: str = "\"texture\":{}"
@@ -221,6 +267,7 @@ fn draw_fullscreen_pass(label: str, pipeline: u32, color_attachment: str, frame_
 const k_plant_vertex_capacity: u32 = 585000
 const k_landmark_vertex_capacity: u32 = 55000
 const k_car_capacity: u32 = 19500
+const k_lamp_capacity: u32 = 15500
 
 struct CityCapacity
 {
@@ -250,9 +297,14 @@ fn upload_tile(resources: Resources, mut fill: CityFill, mesh: Mesh) -> Tile nee
     {
         Gpu.write(resources.car_instances, fill.car_count * instance_bytes, mesh.cars)
     }
+    if tile.lamp_count > 0 && resources.night_lights.has_lamps()
+    {
+        Gpu.write(resources.night_lights.lamp_instances, fill.lamp_count * instance_bytes, mesh.lamps)
+    }
     fill.vertex_count += (sorted_data.len() / k_vertex_float_count).to_u32()
     fill.tree_count += tile.tree_count
     fill.car_count += tile.car_count
+    fill.lamp_count += tile.lamp_count
     tile
 }
 
@@ -277,12 +329,21 @@ fn bake_top_map(resources: Resources, tiles: [Tile]) needs { Gpu }
     Gpu.end_pass()
 }
 
+fn draw_lamp_map(resources: Resources, lamp_count: u32) needs { Gpu }
+{
+    begin_pass("bake", color_attachment_json(resources.night_lights.lamp_map_view), "")
+    Gpu.set_pipeline(resources.night_lights.lamp_pools)
+    Gpu.set_vertex_buffer(0, resources.night_lights.lamp_instances)
+    Gpu.draw(k_quad_vertex_count, lamp_count, 0, 0)
+    Gpu.end_pass()
+}
+
 fn bake_openness_layer(resources: Resources, layer: u32) needs { Gpu }
 {
     draw_fullscreen_pass("bake", resources.pipelines.openness, "{\"view\":{\"ref\":${resources.openness_view}},\"depthSlice\":$layer,\"loadOp\":\"clear\",\"storeOp\":\"store\"}", resources.frame_group, resources.height_map_group, layer)
 }
 
-fn create_resources(capacity: CityCapacity, first_frame: [f32]) -> Resources needs { Gpu }
+fn create_resources(capacity: CityCapacity, first_frame: [f32], has_night_lights: bool) -> Resources needs { Gpu }
 {
     let shader_json = std.json.encode(k_shader_source)
     let shader = create("createShaderModule", "{\"code\":$shader_json}")
@@ -291,7 +352,7 @@ fn create_resources(capacity: CityCapacity, first_frame: [f32]) -> Resources nee
     let frame_group = create("createBindGroup", "{\"layout\":{\"ref\":$frame_layout},\"entries\":[{\"binding\":0,\"resource\":{\"buffer\":{\"ref\":$frame_uniforms}}}]}")
 
     let height_map_layout = create("createBindGroupLayout", "{\"entries\":[${layout_entry_json(3, k_depth_texture_json)}]}")
-    let baked_layout = create("createBindGroupLayout", "{\"entries\":[${layout_entry_json(0, k_depth_texture_json)},${layout_entry_json(1, k_depth_texture_json)},${layout_entry_json(2, k_comparison_sampler_json)},${layout_entry_json(3, k_depth_texture_json)},${layout_entry_json(4, k_color_texture_json)},${layout_entry_json(5, k_volume_texture_json)},${layout_entry_json(6, k_color_texture_json)},${layout_entry_json(7, k_color_texture_json)},${layout_entry_json(8, k_filtering_sampler_json)},${layout_entry_json(9, k_color_texture_json)}]}")
+    let baked_layout = create("createBindGroupLayout", "{\"entries\":[${layout_entry_json(0, k_depth_texture_json)},${layout_entry_json(1, k_depth_texture_json)},${layout_entry_json(2, k_comparison_sampler_json)},${layout_entry_json(3, k_depth_texture_json)},${layout_entry_json(4, k_color_texture_json)},${layout_entry_json(5, k_volume_texture_json)},${layout_entry_json(6, k_color_texture_json)},${layout_entry_json(7, k_color_texture_json)},${layout_entry_json(8, k_filtering_sampler_json)},${layout_entry_json(9, k_color_texture_json)},${layout_entry_json(10, k_color_texture_json)},${layout_entry_json(11, k_color_texture_json)}]}")
     let post_layout = create("createBindGroupLayout", "{\"entries\":[${layout_entry_json(0, k_color_texture_json)},${layout_entry_json(1, k_color_texture_json)},${layout_entry_json(2, k_filtering_sampler_json)}]}")
     let frame_only = create_pipeline_layout("{\"ref\":$frame_layout}")
     let frame_and_height_map = create_pipeline_layout("{\"ref\":$frame_layout},{\"ref\":$height_map_layout}")
@@ -310,20 +371,31 @@ fn create_resources(capacity: CityCapacity, first_frame: [f32]) -> Resources nee
     let near_shadow_view = Gpu.view(create_sampled_target(k_shadow_map_size, k_shadow_map_size, "depth16unorm"))
     let height_map_view = Gpu.view(create_sampled_target(k_top_map_width, k_top_map_height, "depth32float"))
     let albedo_map_view = Gpu.view(create_sampled_target(k_top_map_width, k_top_map_height, "rgba8unorm"))
-    let sky_view = Gpu.view(create_sampled_target(k_sky_map_width, k_sky_map_height, "rgba16float"))
+    let clouds_view = Gpu.view(create_sampled_target(k_cloud_map_width, k_cloud_map_height, "rgba8unorm"))
+    let clear_view = Gpu.view(create_sampled_target(k_clear_sky_map_width, k_clear_sky_map_height, "rgba16float"))
     let ambient_view = Gpu.view(create_sampled_target(k_ambient_map_width, k_ambient_map_height, "rgba16float"))
-    let soft_sky_view = Gpu.view(create_sampled_target(k_soft_sky_map_width, k_soft_sky_map_height, "rgba16float"))
+    let soft_view = Gpu.view(create_sampled_target(k_soft_sky_map_width, k_soft_sky_map_height, "rgba16float"))
     let openness_view = Gpu.view(create("createTexture", "{\"size\":[${k_top_map_width / k_openness_texel_ratio},${k_top_map_height / k_openness_texel_ratio},$k_openness_layer_count],\"dimension\":\"3d\",\"format\":\"rgba8unorm\",\"usage\":$k_sampled_target_usage}"))
     let shadow_sampler = create("createSampler", "{\"compare\":\"less\",\"magFilter\":\"linear\",\"minFilter\":\"linear\"}")
     let linear_sampler = create("createSampler", "{\"addressModeU\":\"repeat\",\"magFilter\":\"linear\",\"minFilter\":\"linear\"}")
 
-    draw_fullscreen_pass("bake", create_pipeline(frame_only, "$fullscreen_stage,${fragment_stage_json(shader, "sky_fs", k_hdr_target_json)}"), color_attachment_json(sky_view), frame_group, 0, 0)
-    draw_fullscreen_pass("bake", create_pipeline(frame_only, "$fullscreen_stage,${fragment_stage_json(shader, "ambient_fs", k_hdr_target_json)}"), color_attachment_json(ambient_view), frame_group, 0, 0)
-    let sky_group = create("createBindGroup", "{\"layout\":{\"ref\":$post_layout},\"entries\":[${group_entry_json(0, sky_view)},${group_entry_json(1, sky_view)},${group_entry_json(2, linear_sampler)}]}")
-    draw_fullscreen_pass("bake", create_pipeline(frame_and_post, "$fullscreen_stage,${fragment_stage_json(shader, "soft_sky_fs", k_hdr_target_json)}"), color_attachment_json(soft_sky_view), frame_group, sky_group, 0)
-
     let height_map_group = create("createBindGroup", "{\"layout\":{\"ref\":$height_map_layout},\"entries\":[${group_entry_json(3, height_map_view)}]}")
     let instance_floats = k_instance_float_count.to_u32()
+    let night_lights = k_no_night_lights
+    let lamp_map_view = albedo_map_view
+    if has_night_lights
+    {
+        let glow_stage = "${fragment_stage_json(shader, "glow_fs", "{\"format\":\"rgba16float\",$k_additive_blend_json}")},$k_backdrop_depth_json,$multisample}"
+        lamp_map_view = Gpu.view(create_sampled_target(k_lamp_map_width, k_lamp_map_height, "r8unorm"))
+        night_lights = NightLights {
+            lamp_map_view
+            lamp_instances: create_empty_buffer(k_lamp_capacity * instance_floats)
+            lamp_pools: create_pipeline(create_pipeline_layout(""), "${vertex_stage_json(shader, "lamp_pool_vs", instance_layout)},${fragment_stage_json(shader, "lamp_pool_fs", "{\"format\":\"r8unorm\",$k_additive_blend_json}")}")
+            lamp_posts: create_pipeline(frame_and_baked, "${vertex_stage_json(shader, "lamp_post_vs", instance_layout)},${fragment_stage_json(shader, "flat_fs", k_hdr_target_json)},$scene_depth}")
+            lamp_glow: create_pipeline(frame_only, "${vertex_stage_json(shader, "lamp_glow_vs", instance_layout)},$glow_stage")
+            car_glow: create_pipeline(frame_only, "${vertex_stage_json(shader, "car_glow_vs", instance_layout)},$glow_stage")
+        }
+    }
 
     Resources {
         pipelines: Pipelines {
@@ -347,6 +419,10 @@ fn create_resources(capacity: CityCapacity, first_frame: [f32]) -> Resources nee
             present: create_pipeline(frame_and_post, "$fullscreen_stage,${fragment_stage_json(shader, "present_fs", k_canvas_target_json)}")
             top_map: create_pipeline(frame_only, "${vertex_stage_json(shader, "top_vs", city_vertex_layout)},${fragment_stage_json(shader, "top_fs", k_rgba8_target_json)},$k_reverse_depth_json")
             openness: create_pipeline(frame_and_height_map, "$fullscreen_stage,${fragment_stage_json(shader, "openness_fs", k_rgba8_target_json)}")
+            clouds: create_pipeline(frame_only, "$fullscreen_stage,${fragment_stage_json(shader, "cloud_fs", k_rgba8_target_json)}")
+            clear_sky: create_pipeline(frame_only, "$fullscreen_stage,${fragment_stage_json(shader, "clear_sky_fs", k_hdr_target_json)}")
+            ambient: create_pipeline(frame_and_post, "$fullscreen_stage,${fragment_stage_json(shader, "ambient_fs", k_hdr_target_json)}")
+            soft_sky: create_pipeline(frame_and_post, "$fullscreen_stage,${fragment_stage_json(shader, "soft_sky_fs", k_hdr_target_json)}")
         }
         targets: k_no_targets
         city_vertices: create_empty_buffer((capacity.vertex_count + k_plant_vertex_capacity + k_landmark_vertex_capacity) * k_vertex_float_count.to_u32())
@@ -360,19 +436,30 @@ fn create_resources(capacity: CityCapacity, first_frame: [f32]) -> Resources nee
         albedo_map_view
         openness_view
         height_map_group
-        baked_group: create("createBindGroup", "{\"layout\":{\"ref\":$baked_layout},\"entries\":[${group_entry_json(0, far_shadow_view)},${group_entry_json(1, near_shadow_view)},${group_entry_json(2, shadow_sampler)},${group_entry_json(3, height_map_view)},${group_entry_json(4, albedo_map_view)},${group_entry_json(5, openness_view)},${group_entry_json(6, sky_view)},${group_entry_json(7, ambient_view)},${group_entry_json(8, linear_sampler)},${group_entry_json(9, soft_sky_view)}]}")
+        baked_group: create("createBindGroup", "{\"layout\":{\"ref\":$baked_layout},\"entries\":[${group_entry_json(0, far_shadow_view)},${group_entry_json(1, near_shadow_view)},${group_entry_json(2, shadow_sampler)},${group_entry_json(3, height_map_view)},${group_entry_json(4, albedo_map_view)},${group_entry_json(5, openness_view)},${group_entry_json(6, clouds_view)},${group_entry_json(7, ambient_view)},${group_entry_json(8, linear_sampler)},${group_entry_json(9, soft_view)},${group_entry_json(10, clear_view)},${group_entry_json(11, lamp_map_view)}]}")
         post_layout
-        linear_sampler
+        clamped_sampler: create("createSampler", "{\"magFilter\":\"linear\",\"minFilter\":\"linear\"}")
+        sky: SkyMaps {
+            clouds_view
+            clear_view
+            ambient_view
+            soft_view
+            sampled_group: create("createBindGroup", "{\"layout\":{\"ref\":$post_layout},\"entries\":[${group_entry_json(0, clear_view)},${group_entry_json(1, clouds_view)},${group_entry_json(2, linear_sampler)}]}")
+            clear_group: create("createBindGroup", "{\"layout\":{\"ref\":$post_layout},\"entries\":[${group_entry_json(0, clear_view)},${group_entry_json(1, clear_view)},${group_entry_json(2, linear_sampler)}]}")
+        }
+        night_lights
     }
 }
 
-const k_no_pipelines: Pipelines = Pipelines { far_shadow: 0, near_shadow: 0, tree_far_shadow: 0, tree_near_shadow: 0, city: [0; 4], far_walls: 0, blocks: 0, trees: 0, cars: 0, backdrop: 0, shrink: 0, bloom: 0, present: 0, top_map: 0, openness: 0 }
+const k_no_pipelines: Pipelines = Pipelines { far_shadow: 0, near_shadow: 0, tree_far_shadow: 0, tree_near_shadow: 0, city: [0; 4], far_walls: 0, blocks: 0, trees: 0, cars: 0, backdrop: 0, shrink: 0, bloom: 0, present: 0, top_map: 0, openness: 0, clouds: 0, clear_sky: 0, ambient: 0, soft_sky: 0 }
 const k_no_targets: Targets = Targets { color: 0, color_view: 0, depth: 0, depth_view: 0, resolved: 0, resolved_view: 0, shrunk: 0, shrunk_view: 0, shrink_group: 0, bloom: 0, bloom_view: 0, bloom_group: 0, present_group: 0 }
-const k_no_resources: Resources = Resources { pipelines: k_no_pipelines, targets: k_no_targets, city_vertices: 0, tree_instances: 0, car_instances: 0, frame_uniforms: 0, frame_group: 0, far_shadow_view: 0, near_shadow_view: 0, height_map_view: 0, albedo_map_view: 0, openness_view: 0, height_map_group: 0, baked_group: 0, post_layout: 0, linear_sampler: 0 }
+const k_no_sky_maps: SkyMaps = SkyMaps { clouds_view: 0, clear_view: 0, ambient_view: 0, soft_view: 0, sampled_group: 0, clear_group: 0 }
+const k_no_night_lights: NightLights = NightLights { lamp_map_view: 0, lamp_instances: 0, lamp_pools: 0, lamp_posts: 0, lamp_glow: 0, car_glow: 0 }
+const k_no_resources: Resources = Resources { pipelines: k_no_pipelines, targets: k_no_targets, city_vertices: 0, tree_instances: 0, car_instances: 0, frame_uniforms: 0, frame_group: 0, far_shadow_view: 0, near_shadow_view: 0, height_map_view: 0, albedo_map_view: 0, openness_view: 0, height_map_group: 0, baked_group: 0, post_layout: 0, clamped_sampler: 0, sky: k_no_sky_maps, night_lights: k_no_night_lights }
 
 fn create_post_group(resources: Resources, input_view: u32, bloom_view: u32) -> u32 needs { Gpu }
 {
-    create("createBindGroup", "{\"layout\":{\"ref\":${resources.post_layout}},\"entries\":[${group_entry_json(0, input_view)},${group_entry_json(1, bloom_view)},${group_entry_json(2, resources.linear_sampler)}]}")
+    create("createBindGroup", "{\"layout\":{\"ref\":${resources.post_layout}},\"entries\":[${group_entry_json(0, input_view)},${group_entry_json(1, bloom_view)},${group_entry_json(2, resources.clamped_sampler)}]}")
 }
 
 fn create_targets(resources: Resources, width: u32, height: u32) -> Targets needs { Gpu }
@@ -420,6 +507,7 @@ struct Views
     camera: math.Mat4
     far_light: math.Mat4
     near_light: math.Mat4
+    lamp_brightness: f32
 }
 
 @derive(Copy)
@@ -491,6 +579,56 @@ fn draw_cars(resources: Resources, tiles: [Tile], visible_tiles: [(u32, f32)]) n
     }
 }
 
+const k_lamp_post_distance_meters: f32 = 500.0
+const k_max_car_glow_distance_meters: f32 = 6000.0
+
+fn draw_lamp_posts(resources: Resources, tiles: [Tile], visible_tiles: [(u32, f32)]) needs { Gpu }
+{
+    Gpu.set_pipeline(resources.night_lights.lamp_posts)
+    Gpu.set_vertex_buffer(0, resources.night_lights.lamp_instances)
+    for (tile_index, tile_distance) in visible_tiles
+    {
+        let tile = tiles[tile_index.to_u64()]
+        if tile.lamp_count > 0 && tile_distance < k_lamp_post_distance_meters
+        {
+            Gpu.draw(k_lamp_post_vertex_count, tile.lamp_count, 0, tile.first_lamp)
+        }
+    }
+}
+
+fn draw_night_glow(resources: Resources, tiles: [Tile], visible_tiles: [(u32, f32)]) needs { Gpu }
+{
+    Gpu.set_pipeline(resources.night_lights.lamp_glow)
+    Gpu.set_vertex_buffer(0, resources.night_lights.lamp_instances)
+    for (tile_index, _) in visible_tiles
+    {
+        let tile = tiles[tile_index.to_u64()]
+        if tile.lamp_count > 0
+        {
+            Gpu.draw(k_quad_vertex_count, tile.lamp_count, 0, tile.first_lamp)
+        }
+    }
+    Gpu.set_pipeline(resources.night_lights.car_glow)
+    Gpu.set_vertex_buffer(0, resources.car_instances)
+    for (tile_index, tile_distance) in visible_tiles
+    {
+        let tile = tiles[tile_index.to_u64()]
+        if tile.car_count == 0 || tile_distance > k_max_car_glow_distance_meters
+        {
+            continue
+        }
+        let vertex_count = if tile_distance < k_fine_detail_distance_meters
+        {
+            k_car_glow_vertex_count
+        }
+        else
+        {
+            k_far_car_glow_vertex_count
+        }
+        Gpu.draw(vertex_count, tile.car_count, 0, tile.first_car)
+    }
+}
+
 fn draw_trees(resources: Resources, tiles: [Tile], visible_tiles: [(u32, f32)]) needs { Gpu }
 {
     Gpu.set_pipeline(resources.pipelines.trees)
@@ -543,22 +681,59 @@ fn draw_scene(resources: Resources, tiles: [Tile], block_tiles: [BlockTile], vie
     draw_city_kind(tiles, visible_tiles, k_kind_wall, views.plain_wall_distance, k_unlimited_distance_meters)
     draw_block_tiles(resources, block_tiles, planes)
     draw_cars(resources, tiles, visible_tiles)
+    if resources.night_lights.has_lamps()
+    {
+        draw_lamp_posts(resources, tiles, visible_tiles)
+    }
     draw_trees(resources, tiles, visible_tiles)
     Gpu.set_pipeline(resources.pipelines.backdrop)
     Gpu.draw(k_fullscreen_vertex_count, 1, 0, 0)
+    if views.lamp_brightness > 0.0
+    {
+        draw_night_glow(resources, tiles, visible_tiles)
+    }
     Gpu.end_pass()
 }
 
-fn render(resources: Resources, frame_data: [f32], tiles: [Tile], block_tiles: [BlockTile], views: Views, stale_shadows: StaleShadows) needs { Gpu }
+fn draw_cloud_map(resources: Resources, first_layer: u32, layer_count: u32) needs { Gpu }
+{
+    begin_pass("clouds", "{\"view\":{\"ref\":${resources.sky.clouds_view}},\"loadOp\":\"load\",\"storeOp\":\"store\"}", "")
+    Gpu.set_pipeline(resources.pipelines.clouds)
+    Gpu.set_bind_group(0, resources.frame_group)
+    for layer in first_layer..first_layer + layer_count
+    {
+        Gpu.draw(k_fullscreen_vertex_count, 1, 0, layer)
+    }
+    Gpu.end_pass()
+}
+
+fn draw_sky_light_maps(resources: Resources) needs { Gpu }
+{
+    let pipelines = resources.pipelines
+    let sky = resources.sky
+    draw_fullscreen_pass("sky", pipelines.clear_sky, color_attachment_json(sky.clear_view), resources.frame_group, 0, 0)
+    draw_fullscreen_pass("sky", pipelines.ambient, color_attachment_json(sky.ambient_view), resources.frame_group, sky.clear_group, 0)
+    draw_fullscreen_pass("sky", pipelines.soft_sky, color_attachment_json(sky.soft_view), resources.frame_group, sky.sampled_group, 0)
+}
+
+fn render(resources: Resources, frame_data: [f32], tiles: [Tile], block_tiles: [BlockTile], views: Views, stale: StaleMaps) needs { Gpu }
 {
     Gpu.write(resources.frame_uniforms, 0, frame_data)
     let pipelines = resources.pipelines
-    if stale_shadows.is_far_stale
+    if stale.cloud_layer_count > 0
+    {
+        draw_cloud_map(resources, stale.first_cloud_layer, stale.cloud_layer_count)
+    }
+    if stale.is_sky_light_stale
+    {
+        draw_sky_light_maps(resources)
+    }
+    if stale.is_far_shadow_stale
     {
         let far_pass = ShadowPass { shadow_view: resources.far_shadow_view, light: views.far_light, city_pipeline: pipelines.far_shadow, tree_pipeline: pipelines.tree_far_shadow }
         draw_shadow_map(resources, far_pass, tiles, views.eye)
     }
-    if stale_shadows.is_near_stale
+    if stale.is_near_shadow_stale
     {
         let near_pass = ShadowPass { shadow_view: resources.near_shadow_view, light: views.near_light, city_pipeline: pipelines.near_shadow, tree_pipeline: pipelines.tree_near_shadow }
         draw_shadow_map(resources, near_pass, tiles, views.eye)

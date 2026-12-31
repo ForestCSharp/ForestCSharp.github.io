@@ -6,7 +6,7 @@
 	{
 		const stylesheet = document.createElement("link");
 		stylesheet.rel = "stylesheet";
-		stylesheet.href = "/shared/interactive/cg-demo.css?v=20261229a";
+		stylesheet.href = "/shared/interactive/cg-demo.css?v=20261230a";
 		stylesheet.dataset.cgDemoStyles = "";
 		document.head.append(stylesheet);
 	}
@@ -38,7 +38,7 @@
 
 		const bootstrap = document.createElement("script");
 		bootstrap.type = "module";
-		bootstrap.src = "/shared/interactive/bootstrap.js?v=20261229a";
+		bootstrap.src = "/shared/interactive/bootstrap.js?v=20261230a";
 		bootstrap.dataset.cgDemoBootstrap = "";
 		document.head.append(bootstrap);
 	};

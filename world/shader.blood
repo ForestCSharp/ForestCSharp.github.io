@@ -1,6 +1,6 @@
 namespace world
 
-const k_frame_float_count: u64 = 72
+const k_frame_float_count: u64 = 80
 
 const k_shader_source: str = r#"
 struct Frame
@@ -12,6 +12,8 @@ struct Frame
   right_and_plain_distance: vec4f,
   up_and_build_seconds: vec4f,
   forward: vec4f,
+  light_dir: vec4f,
+  light_radiance: vec4f,
   sun_dir: vec4f,
   landmark_glow: vec4f,
 }
@@ -22,10 +24,12 @@ struct Frame
 @group(1) @binding(3) var height_map: texture_depth_2d;
 @group(1) @binding(4) var albedo_map: texture_2d<f32>;
 @group(1) @binding(5) var openness_volume: texture_3d<f32>;
-@group(1) @binding(6) var sky_map: texture_2d<f32>;
+@group(1) @binding(6) var cloud_map: texture_2d<f32>;
 @group(1) @binding(7) var ambient_map: texture_2d<f32>;
 @group(1) @binding(8) var smooth_sampler: sampler;
 @group(1) @binding(9) var soft_sky_map: texture_2d<f32>;
+@group(1) @binding(10) var clear_sky_map: texture_2d<f32>;
+@group(1) @binding(11) var lamp_map: texture_2d<f32>;
 @group(1) @binding(0) var post_input: texture_2d<f32>;
 @group(1) @binding(1) var post_bloom: texture_2d<f32>;
 @group(1) @binding(2) var post_sampler: sampler;
@@ -34,7 +38,6 @@ override k_only_far_walls: bool = false;
 
 const k_pi = 3.14159265;
 const k_world_up = vec3f(0.0, 1.0, 0.0);
-const k_sun_radiance = vec3f(15.2, 11.6, 7.5);
 const k_schlick_exponent = 5.0;
 const k_jitter_turn_radians = 6.28;
 
@@ -247,6 +250,14 @@ fn sky_map_dir(uv: vec2f) -> vec3f
   return vec3f(sin(azimuth) * cos(elevation), sin(elevation), cos(azimuth) * cos(elevation));
 }
 
+const k_min_sky_elevation_sin = 0.0005;
+
+fn sky_map_uv(dir: vec3f) -> vec2f
+{
+  let sky_dir = normalize(vec3f(dir.x, max(dir.y, k_min_sky_elevation_sin), dir.z));
+  return vec2f(atan2(sky_dir.x, sky_dir.z) / (2.0 * k_pi), sqrt(asin(sky_dir.y) / (k_pi * 0.5)));
+}
+
 const k_cloud_min_elevation_sin = 0.012;
 const k_cloud_max_march_km = 14.0;
 const k_cloud_step_count = 44;
@@ -259,8 +270,7 @@ const k_cloud_back_anisotropy = -0.15;
 const k_cloud_forward_anisotropy = 0.75;
 const k_cloud_forward_fraction = 0.45;
 const k_cloud_phase_floor = 0.03;
-const k_cloud_shade_color = vec3f(0.50, 0.62, 0.86);
-const k_cloud_shade_gain = 1.1;
+const k_cloud_shade_per_zenith = vec3f(3.93, 2.79, 2.09);
 const k_cloud_shade_range = vec2f(0.35, 0.9);
 const k_cloud_min_transmittance = 0.02;
 const k_cloud_direct_extinction_per_km = 20.0;
@@ -273,73 +283,105 @@ const k_cloud_fade_distance_km = 22.0;
 const k_cloud_horizon_fade_sin = vec2f(0.02, 0.09);
 const k_max_sky_radiance = 60.0;
 
-@fragment fn sky_fs(input: Screen) -> @location(0) vec4f
+const k_everything_layer = 32u;
+const k_cloud_refresh_block_pixels = 2u;
+const k_cloud_refresh_pattern_blocks = vec2u(8u, 4u);
+const k_cloud_refresh_order_step = 37u;
+
+fn cloud_refresh_layer(pixel: vec2u) -> u32
 {
-  let dir = sky_map_dir(input.uv);
-  var color = scattered_sky(dir);
-  if (dir.y > k_cloud_min_elevation_sin)
-  {
-    let near_km = k_cloud_base_km / dir.y;
-    let far_km = min(k_cloud_top_km / dir.y, near_km + k_cloud_max_march_km);
-    let step_count = k_cloud_step_count;
-    let step_km = (far_km - near_km) / f32(step_count);
-    let cos_sun = dot(dir, frame.sun_dir.xyz);
-    let phase = mix(henyey_greenstein_phase(cos_sun, k_cloud_back_anisotropy), henyey_greenstein_phase(cos_sun, k_cloud_forward_anisotropy), k_cloud_forward_fraction) + k_cloud_phase_floor;
-    let shade_radiance = k_cloud_shade_color * k_cloud_shade_gain;
-    var distance_km = near_km + step_km * hash(input.clip_position.xy);
-    var view_transmittance = 1.0;
-    var cloud_radiance = vec3f(0.0);
-    for (var step_index = 0; step_index < step_count && view_transmittance > k_cloud_min_transmittance; step_index++)
-    {
-      let sample_position_km = dir * distance_km;
-      let density = cloud_density(sample_position_km, k_cloud_octave_count);
-      if (density > 0.0)
-      {
-        var sun_depth_km = 0.0;
-        for (var shadow_index = 0; shadow_index < k_cloud_shadow_step_count; shadow_index++)
-        {
-          sun_depth_km += cloud_density(sample_position_km + frame.sun_dir.xyz * (k_cloud_shadow_first_step_km + f32(shadow_index) * k_cloud_shadow_step_km), k_cloud_shadow_octave_count) * k_cloud_shadow_step_km;
-        }
-        let lit_fraction = exp(-sun_depth_km * k_cloud_direct_extinction_per_km) * phase + k_cloud_diffused_gain * exp(-sun_depth_km * k_cloud_diffused_extinction_per_km) * k_cloud_diffused_phase;
-        let height_fraction = (sample_position_km.y - k_cloud_base_km) / (k_cloud_top_km - k_cloud_base_km);
-        let step_radiance = k_sun_radiance * k_cloud_sun_gain * lit_fraction * k_pi + shade_radiance * mix(k_cloud_shade_range.x, k_cloud_shade_range.y, height_fraction);
-        let step_transmittance = exp(-density * step_km * k_cloud_view_extinction_per_km);
-        cloud_radiance += step_radiance * (1.0 - step_transmittance) * view_transmittance;
-        view_transmittance *= step_transmittance;
-      }
-      distance_km += step_km;
-    }
-    let cloud_visibility = exp(-near_km / k_cloud_fade_distance_km) * smoothstep(k_cloud_horizon_fade_sin.x, k_cloud_horizon_fade_sin.y, dir.y);
-    color = mix(color, color * view_transmittance + cloud_radiance, cloud_visibility);
-  }
-  return vec4f(min(color, vec3f(k_max_sky_radiance)), 1.0);
+  let block = pixel / k_cloud_refresh_block_pixels % k_cloud_refresh_pattern_blocks;
+  return (block.y * k_cloud_refresh_pattern_blocks.x + block.x) * k_cloud_refresh_order_step % k_everything_layer;
 }
 
-const k_soft_sky_radius = 8;
-const k_soft_sky_step_uv = vec2f(0.0022, 0.009);
+@fragment fn cloud_fs(input: Screen) -> @location(0) vec4f
+{
+  if (input.layer != k_everything_layer && input.layer != cloud_refresh_layer(vec2u(input.clip_position.xy)))
+  {
+    discard;
+  }
+  let dir = sky_map_dir(input.uv);
+  if (dir.y <= k_cloud_min_elevation_sin)
+  {
+    return vec4f(0.0, 0.0, 0.0, 1.0);
+  }
+  let near_km = k_cloud_base_km / dir.y;
+  let far_km = min(k_cloud_top_km / dir.y, near_km + k_cloud_max_march_km);
+  let step_count = k_cloud_step_count;
+  let step_km = (far_km - near_km) / f32(step_count);
+  var distance_km = near_km + step_km * hash(input.clip_position.xy);
+  var view_transmittance = 1.0;
+  var lit_fractions = vec3f(0.0);
+  for (var step_index = 0; step_index < step_count && view_transmittance > k_cloud_min_transmittance; step_index++)
+  {
+    let sample_position_km = dir * distance_km;
+    let density = cloud_density(sample_position_km, k_cloud_octave_count);
+    if (density > 0.0)
+    {
+      var light_depth_km = 0.0;
+      for (var shadow_index = 0; shadow_index < k_cloud_shadow_step_count; shadow_index++)
+      {
+        light_depth_km += cloud_density(sample_position_km + frame.light_dir.xyz * (k_cloud_shadow_first_step_km + f32(shadow_index) * k_cloud_shadow_step_km), k_cloud_shadow_octave_count) * k_cloud_shadow_step_km;
+      }
+      let height_fraction = (sample_position_km.y - k_cloud_base_km) / (k_cloud_top_km - k_cloud_base_km);
+      let step_fractions = vec3f(exp(-light_depth_km * k_cloud_direct_extinction_per_km), exp(-light_depth_km * k_cloud_diffused_extinction_per_km), mix(k_cloud_shade_range.x, k_cloud_shade_range.y, height_fraction));
+      let step_transmittance = exp(-density * step_km * k_cloud_view_extinction_per_km);
+      lit_fractions += step_fractions * (1.0 - step_transmittance) * view_transmittance;
+      view_transmittance *= step_transmittance;
+    }
+    distance_km += step_km;
+  }
+  let cloud_visibility = exp(-near_km / k_cloud_fade_distance_km) * smoothstep(k_cloud_horizon_fade_sin.x, k_cloud_horizon_fade_sin.y, dir.y);
+  return vec4f(lit_fractions * cloud_visibility, 1.0 - cloud_visibility * (1.0 - view_transmittance));
+}
+
+const k_zenith_uv = vec2f(0.5, 1.0);
+
+fn behind_clouds(dir: vec3f, clear_radiance: vec3f, zenith_radiance: vec3f, cloud: vec4f) -> vec3f
+{
+  let cos_light = dot(dir, frame.light_dir.xyz);
+  let phase = mix(henyey_greenstein_phase(cos_light, k_cloud_back_anisotropy), henyey_greenstein_phase(cos_light, k_cloud_forward_anisotropy), k_cloud_forward_fraction) + k_cloud_phase_floor;
+  let lit_fraction = cloud.r * phase + cloud.g * k_cloud_diffused_gain * k_cloud_diffused_phase;
+  return clear_radiance * cloud.a + frame.light_radiance.xyz * k_cloud_sun_gain * k_pi * lit_fraction + zenith_radiance * k_cloud_shade_per_zenith * cloud.b;
+}
+
+const k_night_horizon_radiance = vec3f(0.046, 0.044, 0.058);
+const k_night_zenith_radiance = vec3f(0.007, 0.015, 0.036);
+const k_night_glow_exponent = 0.4;
+
+@fragment fn clear_sky_fs(input: Screen) -> @location(0) vec4f
+{
+  let dir = sky_map_dir(input.uv);
+  let night_radiance = mix(k_night_horizon_radiance, k_night_zenith_radiance, pow(dir.y, k_night_glow_exponent)) * frame.light_dir.w;
+  return vec4f(min(scattered_sky(dir) + night_radiance, vec3f(k_max_sky_radiance)), 1.0);
+}
+
+const k_soft_sky_radius = 2;
+const k_soft_sky_step_uv = vec2f(0.0088, 0.036);
 const k_soft_sky_edge_uv = vec2f(0.002, 0.998);
-const k_soft_sky_sample_count = 289.0;
+const k_soft_sky_sample_count = 25.0;
 
 @fragment fn soft_sky_fs(input: Screen) -> @location(0) vec4f
 {
+  let zenith_radiance = textureSampleLevel(post_input, post_sampler, k_zenith_uv, 0.0).rgb;
   var color_sum = vec3f(0.0);
   for (var offset_y = -k_soft_sky_radius; offset_y <= k_soft_sky_radius; offset_y++)
   {
     for (var offset_x = -k_soft_sky_radius; offset_x <= k_soft_sky_radius; offset_x++)
     {
       let sample_uv = vec2f(input.uv.x + f32(offset_x) * k_soft_sky_step_uv.x, clamp(input.uv.y + f32(offset_y) * k_soft_sky_step_uv.y, k_soft_sky_edge_uv.x, k_soft_sky_edge_uv.y));
-      color_sum += textureSampleLevel(post_input, post_sampler, sample_uv, 0.0).rgb;
+      color_sum += behind_clouds(sky_map_dir(sample_uv), textureSampleLevel(post_input, post_sampler, sample_uv, 0.0).rgb, zenith_radiance, textureSampleLevel(post_bloom, post_sampler, sample_uv, 0.0));
     }
   }
   return vec4f(color_sum / k_soft_sky_sample_count, 1.0);
 }
 
-const k_ambient_sample_count = 128;
-const k_ambient_sample_count_f32 = 128.0;
+const k_ambient_sample_count = 64;
+const k_ambient_sample_count_f32 = 64.0;
 const k_golden_angle_radians = 2.39996;
 const k_vertical_normal_threshold = 0.9;
 const k_bounce_ground_albedo = vec3f(0.16, 0.15, 0.13);
-const k_bounce_sky_radiance = vec3f(0.5, 0.7, 1.0);
+const k_bounce_sky_per_zenith = vec3f(3.57, 2.86, 2.21);
 
 @fragment fn ambient_fs(input: Screen) -> @location(0) vec4f
 {
@@ -348,6 +390,7 @@ const k_bounce_sky_radiance = vec3f(0.5, 0.7, 1.0);
   let normal = vec3f(sin(azimuth) * cos(elevation), sin(elevation), cos(azimuth) * cos(elevation));
   let tangent = normalize(cross(normal, select(k_world_up, vec3f(1.0, 0.0, 0.0), abs(normal.y) > k_vertical_normal_threshold)));
   let bitangent = cross(normal, tangent);
+  let bounced_radiance = k_bounce_ground_albedo * (frame.light_radiance.xyz * frame.light_dir.y / k_pi + textureSampleLevel(post_input, post_sampler, k_zenith_uv, 0.0).rgb * k_bounce_sky_per_zenith);
   var radiance_sum = vec3f(0.0);
   for (var sample_index = 0; sample_index < k_ambient_sample_count; sample_index++)
   {
@@ -356,11 +399,11 @@ const k_bounce_sky_radiance = vec3f(0.5, 0.7, 1.0);
     let sample_dir = tangent * cos(angle) * sqrt(radius_squared) + bitangent * sin(angle) * sqrt(radius_squared) + normal * sqrt(1.0 - radius_squared);
     if (sample_dir.y > 0.0)
     {
-      radiance_sum += scattered_sky(sample_dir);
+      radiance_sum += textureSampleLevel(post_input, post_sampler, sky_map_uv(sample_dir), 0.0).rgb;
     }
     else
     {
-      radiance_sum += k_bounce_ground_albedo * (k_sun_radiance * frame.sun_dir.y / k_pi + k_bounce_sky_radiance);
+      radiance_sum += bounced_radiance;
     }
   }
   return vec4f(radiance_sum / k_ambient_sample_count_f32, 1.0);
@@ -617,13 +660,17 @@ fn tree_point(vertex_index: u32, tree: vec4f) -> array<vec3f, 2>
   return frame.near_light * vec4f(tree_point(vertex_index, tree)[0], 1.0);
 }
 
-const k_min_sky_elevation_sin = 0.0005;
+fn sky_behind(dir: vec3f, radiance_beyond_air: vec3f) -> vec3f
+{
+  let uv = sky_map_uv(dir);
+  let clear_radiance = textureSampleLevel(clear_sky_map, smooth_sampler, uv, 0.0).rgb + radiance_beyond_air;
+  let zenith_radiance = textureSampleLevel(clear_sky_map, smooth_sampler, k_zenith_uv, 0.0).rgb;
+  return behind_clouds(dir, clear_radiance, zenith_radiance, textureSampleLevel(cloud_map, smooth_sampler, uv, 0.0));
+}
 
 fn sky(dir: vec3f) -> vec3f
 {
-  let sky_dir = normalize(vec3f(dir.x, max(dir.y, k_min_sky_elevation_sin), dir.z));
-  let uv = vec2f(atan2(sky_dir.x, sky_dir.z) / (2.0 * k_pi), sqrt(asin(sky_dir.y) / (k_pi * 0.5)));
-  return textureSampleLevel(sky_map, smooth_sampler, uv, 0.0).rgb;
+  return sky_behind(dir, vec3f(0.0));
 }
 
 fn ambient(normal: vec3f) -> vec3f
@@ -708,20 +755,41 @@ fn open_sky(world_position: vec3f, normal: vec3f) -> f32
   return dot(side_openness, side_weights) / dot(side_weights, vec4f(1.0));
 }
 
+const k_lamp_color = vec3f(1.0, 0.62, 0.30);
+const k_lamp_pool_radiance = 4.0;
+const k_lamp_wall_offset_meters = 2.5;
+const k_lamp_reach_height_meters = vec2f(3.0, 13.0);
+const k_lamp_wall_fraction = 0.45;
+
+fn lamp_light(world_position: vec3f, normal: vec3f) -> vec3f
+{
+  if (frame.landmark_glow.w <= 0.0)
+  {
+    return vec3f(0.0);
+  }
+  let uv = (world_position.xz + normal.xz * k_lamp_wall_offset_meters - k_map_min_meters) / k_map_size_meters;
+  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)))
+  {
+    return vec3f(0.0);
+  }
+  let reach = 1.0 - smoothstep(k_lamp_reach_height_meters.x, k_lamp_reach_height_meters.y, world_position.y - k_street_level_meters);
+  return k_lamp_color * k_lamp_pool_radiance * frame.landmark_glow.w * textureSampleLevel(lamp_map, smooth_sampler, uv, 0.0).r * reach * mix(k_lamp_wall_fraction, 1.0, abs(normal.y));
+}
+
 const k_street_bounce_albedo = vec3f(0.036, 0.034, 0.031);
 const k_street_bounce_height_meters = vec2f(-40.0, 90.0);
 
 fn diffuse_light(world_position: vec3f, normal: vec3f, openness: f32, sun_visibility: f32) -> vec3f
 {
-  let bounced_radiance = k_sun_radiance * k_street_bounce_albedo * (1.0 - openness) * smoothstep(k_street_bounce_height_meters.x, k_street_bounce_height_meters.y, world_position.y);
-  return ambient(normal) * openness + bounced_radiance + k_sun_radiance * max(dot(normal, frame.sun_dir.xyz), 0.0) * sun_visibility / k_pi;
+  let bounced_radiance = frame.light_radiance.xyz * k_street_bounce_albedo * (1.0 - openness) * smoothstep(k_street_bounce_height_meters.x, k_street_bounce_height_meters.y, world_position.y);
+  return ambient(normal) * openness + bounced_radiance + lamp_light(world_position, normal) + frame.light_radiance.xyz * max(dot(normal, frame.light_dir.xyz), 0.0) * sun_visibility / k_pi;
 }
 
 const k_min_normal_dot_view = 0.02;
 
 fn sun_specular(normal: vec3f, dir: vec3f, roughness: f32, base_reflectance: f32) -> f32
 {
-  let light_dir = frame.sun_dir.xyz;
+  let light_dir = frame.light_dir.xyz;
   let normal_dot_light = dot(normal, light_dir);
   let normal_dot_view = max(dot(normal, -dir), k_min_normal_dot_view);
   if (normal_dot_light <= 0.0)
@@ -780,6 +848,8 @@ const k_mirror_floor_edge = vec2f(0.35, 0.5);
 const k_mirror_shadow_offset_meters = 6.0;
 const k_mirror_shadow_depth_bias = 0.0004;
 const k_mirror_floor_detail_distance_meters = 300.0;
+const k_mirror_glow_min_height_meters = 4.0;
+const k_city_glow_radiance = vec3f(0.17, 0.125, 0.082);
 
 fn mirror_light(origin: vec3f, dir: vec3f, near_distance: f32, far_distance: f32) -> vec3f
 {
@@ -787,10 +857,11 @@ fn mirror_light(origin: vec3f, dir: vec3f, near_distance: f32, far_distance: f32
   let albedo = textureLoad(albedo_map, vec2i((origin.xz + dir.xz * (far_distance + k_mirror_texel_inset_meters) - k_map_min_meters) * k_height_map_texels_per_meter), 0).rgb;
   let floor_bands = k_mirror_floor_brightness.x + k_mirror_floor_brightness.y * smoothstep(k_mirror_floor_edge.x, k_mirror_floor_edge.y, abs(fract(hit_position.y / k_mirror_floor_height_meters) - 0.5));
   let wall_normal = normalize(vec3f(-dir.x, 0.0, -dir.z) + k_direction_epsilon);
-  let normal_dot_light = max(dot(wall_normal, frame.sun_dir.xyz), 0.0);
+  let normal_dot_light = max(dot(wall_normal, frame.light_dir.xyz), 0.0);
   let light_position = (frame.far_light * vec4f(hit_position - dir * k_mirror_shadow_offset_meters, 1.0)).xyz;
   let sun_visibility = textureSampleCompareLevel(far_shadow_map, shadow_sampler, light_position.xy * vec2f(0.5, -0.5) + 0.5, light_position.z - k_mirror_shadow_depth_bias);
-  let radiance = albedo * mix(1.0, floor_bands, smoothstep(0.0, 1.0, k_mirror_floor_detail_distance_meters / near_distance)) * (ambient(wall_normal) * open_sky(hit_position, wall_normal) + k_sun_radiance * normal_dot_light * sun_visibility / k_pi);
+  let city_glow = k_city_glow_radiance * frame.sun_dir.w * step(k_mirror_glow_min_height_meters, hit_position.y);
+  let radiance = city_glow + albedo * mix(1.0, floor_bands, smoothstep(0.0, 1.0, k_mirror_floor_detail_distance_meters / near_distance)) * (ambient(wall_normal) * open_sky(hit_position, wall_normal) + lamp_light(hit_position, wall_normal) + frame.light_radiance.xyz * normal_dot_light * sun_visibility / k_pi);
   return hazed(radiance, dir, near_distance);
 }
 
@@ -903,7 +974,7 @@ fn advance_cone(cone: ptr<function, ConeMarch>, origin: vec3f, dir: vec3f, sprea
   if (blocker_height > k_cone_blocker_min_height_meters)
   {
     let covered_fraction = smoothstep(-spread * cone_distance, spread * cone_distance, blocker_height - cone_position.y);
-    (*cone).radiance += hazed(textureLoad(albedo_map, texel_position, 0).rgb * wall_light * k_cone_city_gain, dir, cone_distance) * covered_fraction * (*cone).transmittance;
+    (*cone).radiance += hazed(textureLoad(albedo_map, texel_position, 0).rgb * wall_light * k_cone_city_gain + k_city_glow_radiance * frame.sun_dir.w, dir, cone_distance) * covered_fraction * (*cone).transmittance;
     (*cone).transmittance *= 1.0 - covered_fraction;
   }
   (*cone).distance *= (*cone).step_growth;
@@ -920,7 +991,7 @@ const k_cone_group_count = 10;
 fn smeared(origin: vec3f, dir: vec3f, spread: f32) -> vec3f
 {
   let wall_normal = normalize(vec3f(-dir.x, 0.0, -dir.z) + k_direction_epsilon);
-  let wall_light = ambient(wall_normal) * k_cone_wall_ambient + k_sun_radiance * max(dot(wall_normal, frame.sun_dir.xyz), 0.0) / k_pi * k_cone_wall_sun;
+  let wall_light = ambient(wall_normal) * k_cone_wall_ambient + frame.light_radiance.xyz * max(dot(wall_normal, frame.light_dir.xyz), 0.0) / k_pi * k_cone_wall_sun;
   var cone = ConeMarch(vec3f(0.0), 1.0, k_cone_start_meters, mix(k_cone_step_growth.x, k_cone_step_growth.y, smoothstep(k_cone_step_growth_distance.x, k_cone_step_growth_distance.y, distance(origin, frame.eye_and_seconds.xyz) / frame.right_and_plain_distance.w)));
   for (var group_index = 0; group_index < k_cone_group_count; group_index++)
   {
@@ -930,8 +1001,7 @@ fn smeared(origin: vec3f, dir: vec3f, spread: f32) -> vec3f
       break;
     }
   }
-  let sky_dir = normalize(vec3f(dir.x, max(dir.y, k_min_sky_elevation_sin), dir.z));
-  return cone.radiance + cone.transmittance * textureSampleLevel(soft_sky_map, smooth_sampler, vec2f(atan2(sky_dir.x, sky_dir.z) / (2.0 * k_pi), sqrt(asin(sky_dir.y) / (k_pi * 0.5))), 0.0).rgb;
+  return cone.radiance + cone.transmittance * textureSampleLevel(soft_sky_map, smooth_sampler, sky_map_uv(dir), 0.0).rgb;
 }
 
 const k_haze_viewer_falloff_meters = 1500.0;
@@ -939,11 +1009,16 @@ const k_haze_extra_per_km = 0.017;
 const k_kilometers_per_meter = 0.001;
 const k_haze_sky_elevation_sin = 0.02;
 
-fn hazed(color: vec3f, dir: vec3f, view_distance: f32) -> vec3f
+fn light_through_haze(view_distance: f32) -> vec3f
 {
   let air_thinness = exp(-max(frame.eye_and_seconds.y, 0.0) / k_haze_viewer_falloff_meters);
-  let kept_fraction = exp(-(k_rayleigh_per_km + k_haze_extra_per_km) * air_thinness * view_distance * k_kilometers_per_meter);
-  return mix(sky(normalize(vec3f(dir.x, k_haze_sky_elevation_sin, dir.z))), color, kept_fraction);
+  return exp(-(k_rayleigh_per_km + k_haze_extra_per_km) * air_thinness * view_distance * k_kilometers_per_meter);
+}
+
+fn hazed(color: vec3f, dir: vec3f, view_distance: f32) -> vec3f
+{
+  let kept_fraction = light_through_haze(view_distance);
+  return mix(textureSampleLevel(clear_sky_map, smooth_sampler, sky_map_uv(vec3f(dir.x, k_haze_sky_elevation_sin, dir.z)), 0.0).rgb, color, kept_fraction);
 }
 
 const k_min_stripe_filter_width = 1e-4;
@@ -1182,8 +1257,6 @@ const k_window_alternate_id_seed_scale = 7.0;
 
 const k_average_room_albedo = vec3f(0.22);
 const k_average_room_daylight = 0.12;
-const k_average_lamp_color = vec3f(1.0, 0.8, 0.55);
-const k_average_lamp_radiance = 0.020;
 const k_blind_sun_gain = 0.55;
 const k_blind_sky_gain = 0.45;
 const k_average_blind_albedo = vec3f(0.35, 0.34, 0.33);
@@ -1197,12 +1270,10 @@ const k_room_wall_albedo = vec3f(0.30, 0.27, 0.23);
 const k_room_wall_brightness = vec2f(0.8, 1.2);
 const k_room_floor_albedo = vec3f(0.16, 0.13, 0.10);
 const k_room_ceiling_albedo = vec3f(0.45);
-const k_lamps_on_threshold = 0.91;
 const k_lamp_strip_threshold = 0.6;
 const k_room_daylight_gain = 0.30;
 const k_room_daylight_falloff = 2.6;
-const k_room_lamp_color = vec3f(1.0, 0.80, 0.55);
-const k_room_lamp_radiance = vec2f(0.55, 5.0);
+const k_room_lamp_radiance = vec2f(1.0, 7.0);
 
 const k_blind_drawn = vec2f(1.5, 0.55);
 const k_curtain_blind_drawn = vec2f(1.2, 0.6);
@@ -1281,6 +1352,39 @@ const k_steel_glass_reflectance = vec3f(0.16, 0.135, 0.11);
 const k_window_transmission = vec3f(0.85);
 const k_curtain_transmission = 0.9;
 
+const k_home_lamp_color = vec3f(1.0, 0.72, 0.42);
+const k_office_lamp_color = vec3f(1.0, 0.86, 0.66);
+const k_lit_window_radiance = 0.60;
+const k_lamp_fade_fraction = 0.004;
+const k_lamp_group_blur_scale = 1.0;
+const k_lamp_brightness_range = vec2f(0.25, 2.0);
+const k_lamp_brightness_scale = 97.0;
+const k_building_lit_range = vec2f(0.55, 1.35);
+const k_building_lit_salt = 43.0;
+
+fn building_lit_fraction(seed: f32) -> f32
+{
+  return frame.sun_dir.w * mix(k_building_lit_range.x, k_building_lit_range.y, hash(vec2f(seed, k_building_lit_salt)));
+}
+
+fn lamp_switch(id: f32, lit_fraction: f32) -> f32
+{
+  return smoothstep(0.0, k_lamp_fade_fraction, id - 1.0 + lit_fraction);
+}
+
+fn lamp_group(cell_position: vec2f, group_size: f32, seed: f32, lit_fraction: f32) -> f32
+{
+  let id = hash(floor(cell_position / group_size) * k_window_id_cell_scale + seed * k_window_id_seed_scale);
+  return lamp_switch(id, lit_fraction) * mix(k_lamp_brightness_range.x, k_lamp_brightness_range.y, fract(id * k_lamp_brightness_scale));
+}
+
+fn lamp_glow(cell_position: vec2f, blur: f32, seed: f32, lit_fraction: f32) -> f32
+{
+  let level = max(log2(blur * k_lamp_group_blur_scale), 0.0);
+  let group_size = exp2(floor(level));
+  return mix(lamp_group(cell_position, group_size, seed, lit_fraction), lamp_group(cell_position, group_size * 2.0, seed, lit_fraction), fract(level));
+}
+
 fn facade(style: u32, tint: vec3f, seed: f32, world_position: vec3f, dir: vec3f, normal: vec3f, tangent: vec3f, along: f32, across_width: f32, rise_width: f32, openness: f32, sun_visibility: f32, wall_top: f32, detail: f32) -> Surface
 {
   let is_curtain = style == k_style_curtain_wall || style == k_style_regis;
@@ -1345,8 +1449,8 @@ fn facade(style: u32, tint: vec3f, seed: f32, world_position: vec3f, dir: vec3f,
 
   let view_slant = max(dot(-dir, normal), k_min_slant);
   let view_parallax = vec2f(dot(dir, tangent), dir.y) / view_slant * window_depth / cell_size;
-  let sun_slant = max(dot(frame.sun_dir.xyz, normal), k_min_slant);
-  let sun_parallax = vec2f(dot(frame.sun_dir.xyz, tangent), frame.sun_dir.y) / sun_slant * window_depth / cell_size;
+  let sun_slant = max(dot(frame.light_dir.xyz, normal), k_min_slant);
+  let sun_parallax = vec2f(dot(frame.light_dir.xyz, tangent), frame.light_dir.y) / sun_slant * window_depth / cell_size;
   let sill = vec2f((1.0 - window_width) * 0.5, (1.0 - window_height) * k_sill_fraction);
   let opening_position = cell_position - sill;
   let opening = stripes(opening_position.x, filter_width.x, window_width) * stripes(opening_position.y, filter_width.y, window_height);
@@ -1377,9 +1481,11 @@ fn facade(style: u32, tint: vec3f, seed: f32, world_position: vec3f, dir: vec3f,
   let window_id = hash(cell * k_window_id_cell_scale + seed * k_window_id_seed_scale);
   let window_alternate_id = hash(cell.yx * k_window_alternate_id_cell_scale + seed * k_window_alternate_id_seed_scale);
 
+  let lit_fraction = building_lit_fraction(seed);
+  let lamp_color = select(k_home_lamp_color, k_office_lamp_color, kind > k_office_kind_threshold);
   let sky_light = ambient(normal) * openness;
-  var behind_glass = k_average_room_albedo * (sky_light * k_average_room_daylight) + k_average_lamp_color * k_average_lamp_radiance;
-  let blind_sun = k_sun_radiance * max(dot(normal, frame.sun_dir.xyz), 0.0) / k_pi * k_blind_sun_gain;
+  var behind_glass = k_average_room_albedo * (sky_light * k_average_room_daylight) + lamp_color * k_lit_window_radiance * lamp_glow(cell_position, blur, seed, lit_fraction);
+  let blind_sun = frame.light_radiance.xyz * max(dot(normal, frame.light_dir.xyz), 0.0) / k_pi * k_blind_sun_gain;
   behind_glass = mix(behind_glass, k_average_blind_albedo * (sky_light * k_blind_sky_gain + blind_sun * sun_visibility * k_average_blind_sun), select(k_average_blind_cover, k_curtain_average_blind_cover, is_curtain));
   var glass_normal = normal;
   if (!k_only_far_walls)
@@ -1397,10 +1503,10 @@ fn facade(style: u32, tint: vec3f, seed: f32, world_position: vec3f, dir: vec3f,
     {
       room_albedo = select(k_room_floor_albedo, k_room_ceiling_albedo, ray_dir.y > 0.0);
     }
-    let lamps_on = step(k_lamps_on_threshold, window_id);
+    let lamps_on = lamp_switch(window_id, lit_fraction);
     let lamp_strip = select(0.0, 1.0, hit_distance == floor_distance && ray_dir.y > 0.0) * step(k_lamp_strip_threshold, fract(ray_start.x / bay_width * 2.0 + hit_distance * ray_dir.x / bay_width * 2.0));
     let daylight = sky_light * k_room_daylight_gain * exp(-depth_fraction * k_room_daylight_falloff);
-    let lamp_light = k_room_lamp_color * lamps_on * (k_room_lamp_radiance.x + k_room_lamp_radiance.y * lamp_strip);
+    let lamp_light = lamp_color * lamps_on * (k_room_lamp_radiance.x + k_room_lamp_radiance.y * lamp_strip);
     let room_radiance = room_albedo * (daylight + lamp_light);
     behind_glass = mix(behind_glass, room_radiance, closeness);
     let blind_length = select(window_alternate_id * k_blind_drawn.x - k_blind_drawn.y, window_alternate_id * k_curtain_blind_drawn.x - k_curtain_blind_drawn.y, is_curtain);
@@ -1419,7 +1525,7 @@ fn facade(style: u32, tint: vec3f, seed: f32, world_position: vec3f, dir: vec3f,
   if (is_curtain)
   {
     let spandrel = 1.0 - stripes(opening_position.y, filter_width.y, window_height);
-    behind_glass = mix(behind_glass, tint * k_spandrel_tint * (sky_light + k_sun_radiance * max(dot(normal, frame.sun_dir.xyz), 0.0) / k_pi * 0.5 * sun_visibility), spandrel);
+    behind_glass = mix(behind_glass, tint * k_spandrel_tint * (sky_light + frame.light_radiance.xyz * max(dot(normal, frame.light_dir.xyz), 0.0) / k_pi * 0.5 * sun_visibility), spandrel);
     pane = stripes(opening_position.x, filter_width.x, window_width);
     wall_albedo = mix(k_fin_light_albedo, k_fin_dark_albedo, step(0.5, kind));
     roughness = k_curtain_roughness;
@@ -1563,8 +1669,8 @@ fn water(world_position: vec3f, dir: vec3f, view_distance: f32) -> vec3f
     reflected_light = mix(reflected_light, smeared(vec3f(world_position.x, k_water_reflection_height_meters, world_position.z), reflected_dir, k_water_cone_spread.x + hidden_slope * k_water_cone_spread.y), city_visibility);
   }
   let deep_albedo = mix(k_deep_water_blue_albedo, k_deep_water_green_albedo, noise(world_position.xz * k_deep_water_scale_per_meter));
-  let body_light = deep_albedo * (ambient(k_world_up) + k_sun_radiance * frame.sun_dir.y / k_pi) * k_water_body_gain;
-  return mix(body_light, reflected_light, fresnel) + k_sun_radiance * sun_specular(normal, dir, clamp(k_water_roughness.x + sqrt(hidden_slope) * k_water_roughness_per_slope, k_water_roughness.x, k_water_roughness.y), k_water_base_reflectance);
+  let body_light = deep_albedo * (ambient(k_world_up) + frame.light_radiance.xyz * frame.light_dir.y / k_pi) * k_water_body_gain;
+  return mix(body_light, reflected_light, fresnel) + frame.light_radiance.xyz * sun_specular(normal, dir, clamp(k_water_roughness.x + sqrt(hidden_slope) * k_water_roughness_per_slope, k_water_roughness.x, k_water_roughness.y), k_water_base_reflectance);
 }
 
 const k_bean_position = vec3f(137.6, 3.03, 257.1);
@@ -1628,7 +1734,7 @@ fn bean_light(world_position: vec3f, dir: vec3f, view_distance: f32, part: u32, 
   let plaza_distance = -local_position.y / min(reflected_dir.y, -k_bean_min_descent);
   if (plaza_distance > k_bean_plaza_distance_meters || reflected_dir.y >= 0.0)
   {
-    let sun_disc = k_sun_radiance * sunlit(world_position, normal, turn) * k_sun_disc_gain * smoothstep(k_sun_disc_edge_cos.x, k_sun_disc_edge_cos.y, dot(reflected_dir, frame.sun_dir.xyz));
+    let sun_disc = frame.light_radiance.xyz * sunlit(world_position, normal, turn) * k_sun_disc_gain * smoothstep(k_sun_disc_edge_cos.x, k_sun_disc_edge_cos.y, dot(reflected_dir, frame.light_dir.xyz));
     return (mirrored(world_position, reflected_dir) + sun_disc) * steel_reflectance * bounce_reflectance;
   }
   let plaza_position = world_position + reflected_dir * plaza_distance;
@@ -1659,7 +1765,7 @@ fn visible_surface(input: CityVarying) -> VisibleSurface
   let position_dy = dpdy(input.world_position);
   var normal = normalize(cross(position_dx, position_dy));
   normal = select(normal, -normal, dot(normal, dir) > 0.0);
-  let sun_visibility = select(0.0, sunlit(input.world_position, normal, hash(input.clip_position.xy) * k_jitter_turn_radians), dot(normal, frame.sun_dir.xyz) > 0.0);
+  let sun_visibility = select(0.0, sunlit(input.world_position, normal, hash(input.clip_position.xy) * k_jitter_turn_radians), dot(normal, frame.light_dir.xyz) > 0.0);
   return VisibleSurface(view_distance, dir, position_dx, position_dy, normal, sun_visibility, open_sky(input.world_position, normal));
 }
 
@@ -1667,7 +1773,7 @@ const k_dielectric_reflectance = 0.04;
 
 fn surface_light(input: CityVarying, visible: VisibleSurface, surface: Surface) -> vec3f
 {
-  return surface.albedo * diffuse_light(input.world_position, visible.normal, visible.openness, visible.sun_visibility * surface.sun_visibility) + k_sun_radiance * visible.sun_visibility * surface.sun_visibility * sun_specular(visible.normal, visible.dir, surface.roughness, k_dielectric_reflectance);
+  return surface.albedo * diffuse_light(input.world_position, visible.normal, visible.openness, visible.sun_visibility * surface.sun_visibility) + frame.light_radiance.xyz * visible.sun_visibility * surface.sun_visibility * sun_specular(visible.normal, visible.dir, surface.roughness, k_dielectric_reflectance);
 }
 
 const k_landmark_glow_color = vec3f(1.0, 0.62, 0.25);
@@ -1717,7 +1823,7 @@ const k_wall_detail_fade_start = 0.7;
     {
       reflected_light += glimpsed(input.world_position + visible.normal, reflected_dir) * (1.0 - detail);
     }
-    let sun_disc = k_sun_radiance * visible.sun_visibility * k_sun_disc_gain * smoothstep(k_sun_disc_edge_cos.x, k_sun_disc_edge_cos.y, dot(reflected_dir, frame.sun_dir.xyz));
+    let sun_disc = frame.light_radiance.xyz * visible.sun_visibility * k_sun_disc_gain * smoothstep(k_sun_disc_edge_cos.x, k_sun_disc_edge_cos.y, dot(reflected_dir, frame.light_dir.xyz));
     color = mix(color, surface.behind_glass * (1.0 - fresnel) + (reflected_light + sun_disc) * fresnel, surface.glass_cover);
   }
   return vec4f(hazed(color + landmark_glow(style, surface.glass_cover), visible.dir, visible.view_distance), 1.0);
@@ -1820,11 +1926,11 @@ const k_clump_openness = vec2f(0.55, 0.45);
   var leaf_albedo = mix(k_dark_leaf_albedo, k_light_leaf_albedo, hash(vec2f(input.seed * k_leaf_color_seed.x, k_leaf_color_seed.y)));
   leaf_albedo *= mix(1.0, k_leaf_brightness.x + k_leaf_brightness.y * mix(0.5, leaf, leaf_detail), 1.0);
   let bark_albedo = k_bark_albedo;
-  let wrapped_light = clamp((dot(ruffled_normal, frame.sun_dir.xyz) + k_leaf_wrap) / k_leaf_wrap_range, 0.0, 1.0);
-  let transmitted_light = pow(max(dot(dir, frame.sun_dir.xyz), 0.0), k_leaf_transmission_exponent) * k_leaf_transmission_gain;
+  let wrapped_light = clamp((dot(ruffled_normal, frame.light_dir.xyz) + k_leaf_wrap) / k_leaf_wrap_range, 0.0, 1.0);
+  let transmitted_light = pow(max(dot(dir, frame.light_dir.xyz), 0.0), k_leaf_transmission_exponent) * k_leaf_transmission_gain;
   let crown_openness = mix(k_crown_inner_openness, 1.0, smoothstep(k_crown_inner_height.x, k_crown_inner_height.y, input.height_fraction)) * (k_clump_openness.x + k_clump_openness.y * clump);
-  let light = ambient(ruffled_normal) * open_sky(input.world_position, k_world_up) * crown_openness + k_sun_radiance * sun_visibility * wrapped_light / k_pi * crown_openness;
-  var color = mix(bark_albedo, leaf_albedo, crown) * light + crown * leaf_albedo * k_leaf_transmission_color * k_sun_radiance * sun_visibility * transmitted_light / k_pi;
+  let light = ambient(ruffled_normal) * open_sky(input.world_position, k_world_up) * crown_openness + frame.light_radiance.xyz * sun_visibility * wrapped_light / k_pi * crown_openness + lamp_light(input.world_position, ruffled_normal);
+  var color = mix(bark_albedo, leaf_albedo, crown) * light + crown * leaf_albedo * k_leaf_transmission_color * frame.light_radiance.xyz * sun_visibility * transmitted_light / k_pi;
   return vec4f(hazed(color, dir, view_distance), coverage);
 }
 
@@ -1958,13 +2064,158 @@ const k_car_specular_reflectance = 0.05;
     albedo = select(k_car_tail_lamp_albedo, k_car_head_lamp_albedo, input.car_position.z > 0.0);
     lamp_light = select(k_car_tail_lamp_radiance, k_car_head_lamp_radiance, input.car_position.z > 0.0);
   }
-  let sun_visibility = select(0.0, sunlit(input.world_position, normal, hash(input.clip_position.xy) * k_jitter_turn_radians), dot(normal, frame.sun_dir.xyz) > 0.0);
+  let sun_visibility = select(0.0, sunlit(input.world_position, normal, hash(input.clip_position.xy) * k_jitter_turn_radians), dot(normal, frame.light_dir.xyz) > 0.0);
   let openness = open_sky(input.world_position, k_world_up);
   let fresnel = k_car_base_reflectance + k_car_reflectance_range * pow(1.0 - max(dot(normal, -dir), 0.0), k_schlick_exponent);
   let reflected_dir = reflect(dir, normal);
   let reflected_light = sky(reflected_dir) * openness * smoothstep(-k_car_sky_fade_sin, k_car_sky_fade_sin, reflected_dir.y);
-  let color = albedo * diffuse_light(input.world_position, normal, openness, sun_visibility) * (1.0 - fresnel) + reflected_light * fresnel + k_sun_radiance * sun_visibility * sun_specular(normal, dir, k_car_roughness, k_car_specular_reflectance) + lamp_light;
+  let color = albedo * diffuse_light(input.world_position, normal, openness, sun_visibility) * (1.0 - fresnel) + reflected_light * fresnel + frame.light_radiance.xyz * sun_visibility * sun_specular(normal, dir, k_car_roughness, k_car_specular_reflectance) + lamp_light;
   return vec4f(hazed(color, dir, view_distance), 1.0);
+}
+
+const k_lamp_head_reach_meters = 2.4;
+const k_lamp_head_height_meters = 8.7;
+const k_lamp_pool_radius_meters = 26.0;
+const k_lamp_pool_peak = 0.6;
+const k_lamp_pool_exponent = 1.5;
+
+fn heading_dir(heading: f32) -> vec2f
+{
+  return vec2f(sin(heading), cos(heading));
+}
+
+struct PoolVarying
+{
+  @builtin(position) clip_position: vec4f,
+  @location(0) offset_meters: vec2f,
+}
+
+@vertex fn lamp_pool_vs(@builtin(vertex_index) vertex_index: u32, @location(0) lamp: vec4f) -> PoolVarying
+{
+  let offset_meters = (vec2f(k_quad_corners[vertex_index]) * 2.0 - 1.0) * k_lamp_pool_radius_meters;
+  let ground_position = lamp.xy + heading_dir(lamp.z) * k_lamp_head_reach_meters + offset_meters;
+  let clip_xy = (ground_position - k_map_min_meters) / k_map_size_meters * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+  return PoolVarying(vec4f(clip_xy, 0.0, 1.0), offset_meters);
+}
+
+@fragment fn lamp_pool_fs(input: PoolVarying) -> @location(0) vec4f
+{
+  let distance_squared = dot(input.offset_meters, input.offset_meters);
+  let edge_fade = max(1.0 - distance_squared / (k_lamp_pool_radius_meters * k_lamp_pool_radius_meters), 0.0);
+  return vec4f(k_lamp_pool_peak * edge_fade * pow(1.0 + distance_squared / (k_lamp_head_height_meters * k_lamp_head_height_meters), -k_lamp_pool_exponent), 0.0, 0.0, 0.0);
+}
+
+const k_lamp_post_side_count = 3u;
+const k_lamp_post_joints = array<vec2f, 4>(vec2f(0.0, 0.0), vec2f(0.0, 8.2), vec2f(1.8, 8.85), vec2f(2.7, 8.85));
+const k_lamp_post_radii_meters = array<vec2f, 3>(vec2f(0.11, 0.06), vec2f(0.05, 0.05), vec2f(0.14, 0.14));
+const k_lamp_post_paint = 0x852940u;
+
+@vertex fn lamp_post_vs(@builtin(vertex_index) vertex_index: u32, @location(0) lamp: vec4f) -> CityVarying
+{
+  let quad_corner = k_quad_corners[vertex_index % 6u];
+  let side_index = vertex_index / 6u % k_lamp_post_side_count;
+  let part_index = vertex_index / (6u * k_lamp_post_side_count);
+  let axis = normalize(k_lamp_post_joints[part_index + 1u] - k_lamp_post_joints[part_index]);
+  let turn = f32(side_index + quad_corner.x) / f32(k_lamp_post_side_count) * 2.0 * k_pi;
+  let radius = k_lamp_post_radii_meters[part_index][quad_corner.y];
+  let along_arm_and_up = k_lamp_post_joints[part_index + quad_corner.y] + vec2f(-axis.y, axis.x) * cos(turn) * radius;
+  let arm_dir = heading_dir(lamp.z);
+  let plan_position = lamp.xy + arm_dir * along_arm_and_up.x + vec2f(-arm_dir.y, arm_dir.x) * sin(turn) * radius;
+  let world_position = vec3f(plan_position.x, k_street_level_meters + along_arm_and_up.y * instance_growth(lamp), plan_position.y);
+  return CityVarying(frame.view_projection * vec4f(world_position, 1.0), world_position, k_lamp_post_paint, 0.0, 0.0);
+}
+
+struct GlowVarying
+{
+  @builtin(position) clip_position: vec4f,
+  @location(0) offset: vec2f,
+  @location(1) @interpolate(flat) radiance: vec3f,
+  @location(2) @interpolate(flat) is_beam: u32,
+}
+
+const k_glow_min_radius_pixels = 1.6;
+const k_glow_falloff = 4.0;
+const k_glow_lift_meters = 0.5;
+
+fn glow_sprite(center: vec3f, vertex_index: u32, radius_meters: f32, radiance: vec3f) -> GlowVarying
+{
+  let center_to_eye = frame.eye_and_seconds.xyz - center;
+  let view_distance = length(center_to_eye);
+  let pixel_meters = view_distance * length(frame.up_and_build_seconds.xyz) / k_reference_half_height_pixels;
+  let drawn_radius = max(radius_meters, pixel_meters * k_glow_min_radius_pixels);
+  let size_ratio = radius_meters / drawn_radius;
+  let offset = vec2f(k_quad_corners[vertex_index % 6u]) * 2.0 - 1.0;
+  let world_position = center + center_to_eye / view_distance * k_glow_lift_meters + (normalize(frame.right_and_plain_distance.xyz) * offset.x + normalize(frame.up_and_build_seconds.xyz) * offset.y) * drawn_radius;
+  return GlowVarying(frame.view_projection * vec4f(world_position, 1.0), offset, radiance * size_ratio * size_ratio * frame.landmark_glow.w * light_through_haze(view_distance), 0u);
+}
+
+const k_lamp_glow_radius_meters = 0.6;
+const k_lamp_glow_radiance = 34.0;
+const k_glow_brightness_range = vec2f(0.7, 1.3);
+
+@vertex fn lamp_glow_vs(@builtin(vertex_index) vertex_index: u32, @location(0) lamp: vec4f) -> GlowVarying
+{
+  let plan_position = lamp.xy + heading_dir(lamp.z) * k_lamp_head_reach_meters;
+  let brightness = k_lamp_glow_radiance * mix(k_glow_brightness_range.x, k_glow_brightness_range.y, fract(lamp.w));
+  return glow_sprite(vec3f(plan_position.x, k_street_level_meters + k_lamp_head_height_meters, plan_position.y), vertex_index, k_lamp_glow_radius_meters, k_lamp_color * brightness);
+}
+
+const k_car_light_count = 4u;
+const k_car_light_offset_meters = vec3f(0.7, 0.67, 2.25);
+const k_car_light_radius_meters = 0.45;
+const k_head_light_radiance = vec3f(26.0, 24.0, 20.0);
+const k_tail_light_radiance = vec3f(9.0, 0.35, 0.18);
+const k_car_light_side_fraction = 0.06;
+const k_beam_height_meters = 0.12;
+const k_head_beam_half_width_meters = 4.5;
+const k_head_beam_start_meters = 2.2;
+const k_head_beam_length_meters = 24.0;
+const k_head_beam_radiance = vec3f(0.34, 0.31, 0.25);
+const k_tail_beam_half_width_meters = 2.2;
+const k_tail_beam_length_meters = 7.0;
+const k_tail_beam_radiance = vec3f(0.075, 0.004, 0.002);
+
+@vertex fn car_glow_vs(@builtin(vertex_index) vertex_index: u32, @location(0) car: vec4f) -> GlowVarying
+{
+  let quad_index = vertex_index / 6u;
+  let forward = heading_dir(car.z);
+  let aside = vec2f(forward.y, -forward.x);
+  let brightness = mix(k_glow_brightness_range.x, k_glow_brightness_range.y, fract(car.w)) * instance_growth(car);
+  let is_head = quad_index % 2u == 0u;
+  let end_sign = select(-1.0, 1.0, is_head);
+  if (quad_index < k_car_light_count)
+  {
+    let side_sign = select(-1.0, 1.0, quad_index < 2u);
+    let plan_position = car.xy + aside * side_sign * k_car_light_offset_meters.x + forward * end_sign * k_car_light_offset_meters.z;
+    let center = vec3f(plan_position.x, k_car_street_height_meters + k_car_light_offset_meters.y, plan_position.y);
+    let facing = max(dot(normalize(frame.eye_and_seconds.xyz - center).xz, forward * end_sign), 0.0);
+    let radiance = select(k_tail_light_radiance, k_head_light_radiance, is_head) * mix(k_car_light_side_fraction, 1.0, facing * facing);
+    return glow_sprite(center, vertex_index, k_car_light_radius_meters, radiance * brightness);
+  }
+  let beam_position = vec2f(k_quad_corners[vertex_index % 6u]) * vec2f(2.0, 1.0) - vec2f(1.0, 0.0);
+  let half_width = select(k_tail_beam_half_width_meters, k_head_beam_half_width_meters, is_head);
+  let beam_length = select(k_tail_beam_length_meters, k_head_beam_length_meters, is_head);
+  let plan_position = car.xy + aside * beam_position.x * half_width + forward * end_sign * (k_head_beam_start_meters + beam_position.y * beam_length);
+  let world_position = vec3f(plan_position.x, k_street_level_meters + k_beam_height_meters, plan_position.y);
+  let radiance = select(k_tail_beam_radiance, k_head_beam_radiance, is_head) * brightness * frame.landmark_glow.w * light_through_haze(distance(world_position, frame.eye_and_seconds.xyz));
+  return GlowVarying(frame.view_projection * vec4f(world_position, 1.0), beam_position, radiance, 1u);
+}
+
+const k_beam_fade_in_fraction = 0.12;
+const k_beam_width_range = vec2f(0.25, 0.75);
+const k_beam_edge_falloff = 3.0;
+
+@fragment fn glow_fs(input: GlowVarying) -> @location(0) vec4f
+{
+  let edge_distance_squared = dot(input.offset, input.offset);
+  var strength = exp(-edge_distance_squared * k_glow_falloff) * max(1.0 - edge_distance_squared, 0.0);
+  if (input.is_beam == 1u)
+  {
+    let across = input.offset.x / mix(k_beam_width_range.x, k_beam_width_range.y, input.offset.y);
+    let remaining = 1.0 - input.offset.y;
+    strength = exp(-across * across * k_beam_edge_falloff) * remaining * remaining * smoothstep(0.0, k_beam_fade_in_fraction, input.offset.y) * (1.0 - input.offset.x * input.offset.x);
+  }
+  return vec4f(input.radiance * strength, 0.0);
 }
 
 struct BackdropVarying
@@ -2024,16 +2275,21 @@ const k_block_openness = 0.8;
   let dir = eye_to_surface / view_distance;
   var normal = normalize(cross(dpdx(input.world_position), dpdy(input.world_position)));
   normal = select(normal, -normal, dot(normal, dir) > 0.0);
-  let sun_visibility = select(0.0, 1.0, dot(normal, frame.sun_dir.xyz) > 0.0);
+  let sun_visibility = select(0.0, 1.0, dot(normal, frame.light_dir.xyz) > 0.0);
   var albedo = input.albedo;
+  var emitted = vec3f(0.0);
   let is_wall = abs(normal.y) < 0.5;
   if (is_wall)
   {
     let along = select(input.world_position.x, input.world_position.z, abs(normal.x) > abs(normal.z));
     let pixel_size = view_distance * length(frame.up_and_build_seconds.xyz) / k_reference_half_height_pixels;
-    albedo = mix(albedo, k_block_window_albedo, k_block_window_opacity * stripes(along / k_block_window_spacing_meters.x, pixel_size / k_block_window_spacing_meters.x, k_block_window_fraction) * stripes(input.world_position.y / k_block_window_spacing_meters.y, pixel_size / k_block_window_spacing_meters.y, k_block_window_fraction));
+    let cell_position = vec2f(along, input.world_position.y) / k_block_window_spacing_meters;
+    let filter_width = pixel_size / k_block_window_spacing_meters;
+    let window_cover = stripes(cell_position.x, filter_width.x, k_block_window_fraction) * stripes(cell_position.y, filter_width.y, k_block_window_fraction);
+    albedo = mix(albedo, k_block_window_albedo, k_block_window_opacity * window_cover);
+    emitted = k_home_lamp_color * k_lit_window_radiance * window_cover * lamp_glow(cell_position, filter_width.x, 0.0, frame.sun_dir.w);
   }
-  return vec4f(hazed(albedo * diffuse_light(input.world_position, normal, k_block_openness, sun_visibility), dir, view_distance), 1.0);
+  return vec4f(hazed(albedo * diffuse_light(input.world_position, normal, k_block_openness, sun_visibility) + emitted, dir, view_distance), 1.0);
 }
 
 @vertex fn backdrop_vs(@builtin(vertex_index) vertex_index: u32) -> BackdropVarying
@@ -2042,13 +2298,25 @@ const k_block_openness = 0.8;
   return BackdropVarying(vec4f(clip_xy, 0.0, 1.0), frame.forward.xyz + frame.right_and_plain_distance.xyz * clip_xy.x + frame.up_and_build_seconds.xyz * clip_xy.y);
 }
 
-const k_visible_sun_gain = 40.0;
-const k_visible_sun_edge_cos = vec2f(0.99996, 0.99998);
+const k_star_cells_per_radian = 190.0;
+const k_star_threshold = 0.9975;
+const k_star_radius_cells = 0.42;
+const k_star_radiance = 0.7;
+const k_star_horizon_fade_sin = vec2f(0.05, 0.45);
+
+fn stars(dir: vec3f) -> f32
+{
+  let star_position = dir * k_star_cells_per_radian;
+  let brightness = smoothstep(k_star_threshold, 1.0, hash_3d(floor(star_position)));
+  return brightness * (1.0 - smoothstep(0.0, k_star_radius_cells, length(fract(star_position) - 0.5))) * k_star_radiance * smoothstep(k_star_horizon_fade_sin.x, k_star_horizon_fade_sin.y, dir.y) * frame.light_dir.w;
+}
+
+const k_visible_disc_edge_cos = vec2f(0.99996, 0.99998);
 
 @fragment fn backdrop_fs(input: BackdropVarying) -> @location(0) vec4f
 {
   let dir = normalize(input.dir);
-  return vec4f(sky(dir) + k_sun_radiance * k_visible_sun_gain * smoothstep(k_visible_sun_edge_cos.x, k_visible_sun_edge_cos.y, dot(dir, frame.sun_dir.xyz)), 1.0);
+  return vec4f(sky_behind(dir, stars(dir) + frame.light_radiance.xyz * frame.light_radiance.w * smoothstep(k_visible_disc_edge_cos.x, k_visible_disc_edge_cos.y, dot(dir, frame.light_dir.xyz))), 1.0);
 }
 
 const k_shrink_taps_per_side = 4;
@@ -2118,7 +2386,6 @@ fn agx_tonemap(color: vec3f) -> vec3f
 const k_vignette_shape = vec2f(1.0, 0.8);
 const k_vignette_strength = 0.45;
 const k_bloom_strength = 0.05;
-const k_exposure = 0.74;
 const k_dither_levels = 160.0;
 
 @fragment fn present_fs(input: Screen) -> @location(0) vec4f
@@ -2126,7 +2393,7 @@ const k_dither_levels = 160.0;
   let color = textureLoad(post_input, vec2i(input.clip_position.xy), 0).rgb;
   let bloom = textureSampleLevel(post_bloom, post_sampler, input.uv, 0.0).rgb;
   let edge_distance = length((input.uv - 0.5) * k_vignette_shape);
-  let exposed_color = mix(color, bloom, k_bloom_strength) * k_exposure * (1.0 - edge_distance * edge_distance * k_vignette_strength);
+  let exposed_color = mix(color, bloom, k_bloom_strength) * frame.forward.w * (1.0 - edge_distance * edge_distance * k_vignette_strength);
   return vec4f(clamp(agx_tonemap(exposed_color), vec3f(0.0), vec3f(1.0)) + (hash(input.clip_position.xy) - 0.5) / k_dither_levels, 1.0);
 }
 "#

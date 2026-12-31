@@ -1,6 +1,6 @@
-import { load_demo } from "./demo-registry.js?v=20261229a";
-import { get_runtime } from "./runtime.js?v=20261229a";
-import { k_background_css_color } from "./scene-tools.js?v=20261229a";
+import { load_demo } from "./demo-registry.js?v=20261230a";
+import { get_runtime } from "./runtime.js?v=20261230a";
+import { k_background_css_color } from "./scene-tools.js?v=20261230a";
 
 const initialize_observer = new IntersectionObserver((entries) =>
 {

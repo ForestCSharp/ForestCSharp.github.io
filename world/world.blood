@@ -22,12 +22,32 @@ pub struct World
     pitch: f32
     velocity: math.Vec3
     time_seconds: f32
+    day_hour: f32
+    day_seconds: f32
+    sky_drawn_hour: f32
+    next_sky_step: u32
+    sun_declination: f32
+    clock_offset_hours: f32
+    is_day_held: u32
+    sky_light_dir: math.Vec3
+    next_cloud_layer: u32
+    late_cloud_layer_count: u32
+    is_view_held: u32
+    look_turn: math.Vec2
+    look_velocity: math.Vec2
+    idle_seconds: f32
+    drift_strength: f32
+    drift_seconds: f32
     aspect_ratio: f32
     viewport_height_pixels: f32
     landmark_glow: [f32; 3]
+    has_lamp_map: u32
+    lamp_power: f32
     hovered_place: i32
     has_shadows: u32
     near_shadow_center: math.Vec2
+    far_shadow_dir: math.Vec3
+    near_shadow_dir: math.Vec3
     flight: Flight
     pace: Pace
     city_fill: CityFill
@@ -53,10 +73,13 @@ struct Camera
 }
 
 @derive(Copy)
-struct StaleShadows
+struct StaleMaps
 {
-    is_far_stale: bool
-    is_near_stale: bool
+    is_far_shadow_stale: bool
+    is_near_shadow_stale: bool
+    is_sky_light_stale: bool
+    first_cloud_layer: u32
+    cloud_layer_count: u32
 }
 
 const k_start_eye: math.Vec3 = math.Vec3 { x: 2900.0, y: 215.0, z: 420.0 }
@@ -64,8 +87,6 @@ const k_start_yaw: f32 = -1.295
 const k_start_pitch: f32 = 0.012
 const k_start_aspect_ratio: f32 = 1.6
 const k_start_viewport_height_pixels: f32 = 900.0
-
-const k_sun_dir: math.Vec3 = math.Vec3 { x: 0.867, y: 0.292, z: 0.404 }
 
 const k_min_tan_half_height: f32 = 0.36
 const k_min_tan_half_width: f32 = 0.49
@@ -318,39 +339,50 @@ const k_plain_wall_pixel_meters: f32 = 0.8
 const k_far_light_center: math.Vec3 = math.Vec3 { x: -350.0, y: 120.0, z: -300.0 }
 const k_far_light_distance_meters: f32 = 5000.0
 const k_far_light_half_width_meters: f32 = 3200.0
-const k_far_light_half_height_meters: f32 = 1150.0
+const k_far_light_ground_depth_meters: f32 = 3153.0
+const k_far_light_wall_height_meters: f32 = 240.0
 const k_far_light_near_plane_meters: f32 = 1000.0
 const k_far_light_far_plane_meters: f32 = 9000.0
 
 const k_near_light_center_height_meters: f32 = 60.0
 const k_near_light_distance_meters: f32 = 2000.0
 const k_near_light_half_width_meters: f32 = 700.0
-const k_near_light_half_height_meters: f32 = 420.0
+const k_near_light_ground_depth_meters: f32 = 700.0
+const k_near_light_wall_height_meters: f32 = 225.0
 const k_near_light_near_plane_meters: f32 = 100.0
 const k_near_light_far_plane_meters: f32 = 3900.0
+
+fn light_half_height(light_dir: math.Vec3, ground_depth: f32, wall_height: f32) -> f32
+{
+    ground_depth * light_dir.y + wall_height * std.f32.sqrt(1.0f32 - light_dir.y * light_dir.y)
+}
 
 fn World.views(world: World) -> Views
 {
     let camera = world.camera()
     let camera_view = math.Mat4.look_to_rh(world.eye, camera.forward, math.Vec3.Y)
     let camera_projection = math.Mat4.perspective_infinite_reverse_rh(2.0f32 * std.f32.atan(camera.tan_half_height), world.aspect_ratio, k_camera_near_plane_meters)
-    let far_light_view = math.Mat4.look_at_rh(k_far_light_center.add(k_sun_dir.scale(k_far_light_distance_meters)), k_far_light_center, math.Vec3.Y)
-    let far_light_projection = math.Mat4.orthographic_rh_zo(-k_far_light_half_width_meters, k_far_light_half_width_meters, -k_far_light_half_height_meters, k_far_light_half_height_meters, k_far_light_near_plane_meters, k_far_light_far_plane_meters)
+    let far_light_view = math.Mat4.look_at_rh(k_far_light_center.add(world.far_shadow_dir.scale(k_far_light_distance_meters)), k_far_light_center, math.Vec3.Y)
+    let far_half_height = light_half_height(world.far_shadow_dir, k_far_light_ground_depth_meters, k_far_light_wall_height_meters)
+    let far_light_projection = math.Mat4.orthographic_rh_zo(-k_far_light_half_width_meters, k_far_light_half_width_meters, -far_half_height, far_half_height, k_far_light_near_plane_meters, k_far_light_far_plane_meters)
     let near_light_center = vec3(world.near_shadow_center.x, k_near_light_center_height_meters, world.near_shadow_center.y)
-    let near_light_view = math.Mat4.look_at_rh(near_light_center.add(k_sun_dir.scale(k_near_light_distance_meters)), near_light_center, math.Vec3.Y)
-    let near_light_projection = math.Mat4.orthographic_rh_zo(-k_near_light_half_width_meters, k_near_light_half_width_meters, -k_near_light_half_height_meters, k_near_light_half_height_meters, k_near_light_near_plane_meters, k_near_light_far_plane_meters)
+    let near_light_view = math.Mat4.look_at_rh(near_light_center.add(world.near_shadow_dir.scale(k_near_light_distance_meters)), near_light_center, math.Vec3.Y)
+    let near_half_height = light_half_height(world.near_shadow_dir, k_near_light_ground_depth_meters, k_near_light_wall_height_meters)
+    let near_light_projection = math.Mat4.orthographic_rh_zo(-k_near_light_half_width_meters, k_near_light_half_width_meters, -near_half_height, near_half_height, k_near_light_near_plane_meters, k_near_light_far_plane_meters)
     Views {
         eye: world.eye
         plain_wall_distance: k_plain_wall_pixel_meters * world.viewport_height_pixels / (2.0f32 * camera.tan_half_height)
         camera: camera_projection.mul(camera_view)
         far_light: far_light_projection.mul(far_light_view)
         near_light: near_light_projection.mul(near_light_view)
+        lamp_brightness: world.lamp_brightness()
     }
 }
 
 fn World.frame_data(world: World, views: Views) -> Vec<f32>
 {
     let camera = world.camera()
+    let daylight = world.daylight()
     let frame_data: Vec<f32> = Vec.with_capacity(k_frame_float_count)
     push_matrix(mut frame_data, views.camera)
     push_matrix(mut frame_data, views.far_light)
@@ -358,9 +390,11 @@ fn World.frame_data(world: World, views: Views) -> Vec<f32>
     push_vec4(mut frame_data, world.eye, world.time_seconds)
     push_vec4(mut frame_data, camera.right.scale(camera.tan_half_width), views.plain_wall_distance)
     push_vec4(mut frame_data, camera.up.scale(camera.tan_half_height), world.build_seconds)
-    push_vec4(mut frame_data, camera.forward, 0.0)
-    push_vec4(mut frame_data, k_sun_dir.normalize_or_zero(), 0.0)
-    push_vec4(mut frame_data, vec3(world.landmark_glow[0], world.landmark_glow[1], world.landmark_glow[2]), 0.0)
+    push_vec4(mut frame_data, camera.forward, daylight.exposure)
+    push_vec4(mut frame_data, daylight.light_dir, daylight.night)
+    push_vec4(mut frame_data, daylight.light_radiance, daylight.disc_gain)
+    push_vec4(mut frame_data, daylight.sun_dir, daylight.lit_window_fraction)
+    push_vec4(mut frame_data, vec3(world.landmark_glow[0], world.landmark_glow[1], world.landmark_glow[2]), views.lamp_brightness)
     frame_data
 }
 
@@ -374,12 +408,32 @@ fn new_world(gpu: Resources) -> World
         pitch: k_start_pitch
         velocity: math.Vec3.ZERO
         time_seconds: 0.0
+        day_hour: k_start_hour
+        day_seconds: k_default_day_seconds
+        sky_drawn_hour: k_start_hour
+        next_sky_step: 0
+        sun_declination: k_start_declination_radians
+        clock_offset_hours: 0.0
+        is_day_held: 0
+        sky_light_dir: sun_dir_at(k_start_solar_time)
+        next_cloud_layer: 0
+        late_cloud_layer_count: 0
+        is_view_held: 0
+        look_turn: math.Vec2.ZERO
+        look_velocity: math.Vec2.ZERO
+        idle_seconds: 0.0
+        drift_strength: 0.0
+        drift_seconds: 0.0
         aspect_ratio: k_start_aspect_ratio
         viewport_height_pixels: k_start_viewport_height_pixels
         landmark_glow: [0.0, 0.0, 0.0]
+        has_lamp_map: 0
+        lamp_power: 0.0
         hovered_place: k_no_place
         has_shadows: 0
         near_shadow_center: math.Vec2.ZERO
+        far_shadow_dir: sun_dir_at(k_start_solar_time)
+        near_shadow_dir: sun_dir_at(k_start_solar_time)
         flight: k_no_flight
         pace: k_new_pace
         city_fill: k_empty_fill
@@ -408,7 +462,7 @@ pub fn world_grid_len() -> u32
 }
 
 @export("world_init")
-pub fn init(mut world: World, mut height_grid: [f32], skyline_words: [u16]) needs { Gpu }
+pub fn init(mut world: World, mut height_grid: [f32], skyline_words: [u16], can_light_night: u32) needs { Gpu }
 {
     for height in mut height_grid
     {
@@ -417,7 +471,11 @@ pub fn init(mut world: World, mut height_grid: [f32], skyline_words: [u16]) need
     let reader = Reader { position: 0 }
     let capacity = CityCapacity { vertex_count: reader.next_u32(skyline_words), tree_count: reader.next_u32(skyline_words) }
     world = new_world(k_no_resources)
-    world.gpu = create_resources(capacity, world.frame_data(world.views()))
+    if can_light_night == 1
+    {
+        world.pace.allow_night_lights()
+    }
+    world.gpu = create_resources(capacity, world.frame_data(world.views()), world.pace.can_light_night())
     while reader.position < skyline_words.len()
     {
         let (tile_index, mesh) = read_city_tile(mut reader, skyline_words, mut height_grid)
@@ -429,6 +487,8 @@ pub fn init(mut world: World, mut height_grid: [f32], skyline_words: [u16]) need
         let mesh = build_landmark(landmark_index, mut height_grid)
         world.tiles[k_first_landmark_tile + landmark_index] = upload_tile(world.gpu, mut world.city_fill, mesh)
     }
+    draw_cloud_map(world.gpu, k_cloud_refresh_layer_count, 1)
+    draw_sky_light_maps(world.gpu)
     bake_top_map(world.gpu, world.tiles)
     for layer in 0..k_openness_layer_count
     {
@@ -528,6 +588,7 @@ pub fn add_city_tile(mut world: World, mut height_grid: [f32], words: [u16]) nee
     let (tile_index, mesh) = read_city_tile(mut reader, words, mut height_grid)
     mark_late_arrivals(mut mesh.trees, k_skyline_trees_min_x_meters, world.arrival_ticks())
     mark_late_arrivals(mut mesh.cars, std.f32.MAX, world.arrival_ticks())
+    mark_late_arrivals(mut mesh.lamps, std.f32.MAX, world.arrival_ticks())
     let tile = upload_tile(world.gpu, mut world.city_fill, mesh)
     tile.arrival_milliseconds = (world.arrival_seconds() * k_milliseconds_per_second).to_u32()
     world.tiles[tile_index] = tile
@@ -542,6 +603,11 @@ pub fn add_city_tile(mut world: World, mut height_grid: [f32], words: [u16]) nee
 pub fn finish_city(mut world: World) needs { Gpu }
 {
     bake_top_map(world.gpu, world.tiles)
+    if world.gpu.night_lights.has_lamps()
+    {
+        draw_lamp_map(world.gpu, world.city_fill.lamp_count)
+        world.has_lamp_map = 1
+    }
     world.next_openness_layer = 0
     world.has_shadows = 0
 }
@@ -573,8 +639,9 @@ pub fn look(mut world: World, x_fraction: f32, y_fraction: f32)
     }
     world.hurry_opening()
     let camera = world.camera()
-    world.yaw += 2.0f32 * x_fraction * camera.tan_half_width
-    world.pitch = std.f32.clamp(world.pitch - 2.0f32 * y_fraction * camera.tan_half_height, -k_max_pitch, k_max_pitch)
+    let turn = math.Vec2.new(2.0f32 * x_fraction * camera.tan_half_width, -2.0f32 * y_fraction * camera.tan_half_height)
+    world.turn_view(turn)
+    world.look_turn = world.look_turn.add(turn)
 }
 
 const k_max_push_speed: f32 = 1600.0
@@ -665,6 +732,8 @@ pub fn flythru(mut world: World, seconds: f32)
     world.velocity = math.Vec3.ZERO
     world.flight.duration_seconds = 0.0
     world.time_seconds = seconds
+    world.day_hour = k_start_hour
+    world.advance_day(seconds)
     world.finish_rise()
 }
 
@@ -690,12 +759,38 @@ fn World.ease_landmark_glow(mut world: World, delta_time: f32)
     }
 }
 
+const k_lamp_power_ease_per_second: f32 = 2.5
+const k_lamp_power_dead_band: f32 = 0.004
+
+fn World.ease_lamp_power(mut world: World, delta_time: f32)
+{
+    let target_power: f32 = if world.has_lamp_map == 1 && world.pace.can_light_night()
+    {
+        1.0
+    }
+    else
+    {
+        0.0
+    }
+    world.lamp_power = std.f32.lerp(world.lamp_power, target_power, 1.0f32 - std.f32.exp(-delta_time * k_lamp_power_ease_per_second))
+    if std.f32.abs(world.lamp_power - target_power) < k_lamp_power_dead_band
+    {
+        world.lamp_power = target_power
+    }
+}
+
 fn round_to_shadow_stride(coordinate: f32) -> f32
 {
     std.f32.round(coordinate / k_near_shadow_stride_meters) * k_near_shadow_stride_meters
 }
 
-fn World.move_near_shadow(mut world: World) -> StaleShadows
+const k_light_jump_radians: f32 = 0.01
+const k_catch_up_cloud_layers: u32 = 4
+const k_far_shadow_max_turn_radians: f32 = 0.006
+const k_near_shadow_max_turn_radians: f32 = 0.0014
+const k_min_shadow_dir_sin: f32 = 0.06
+
+fn World.find_stale_maps(mut world: World) -> StaleMaps
 {
     let point_ahead = world.eye.add(world.camera().forward.scale(k_near_light_half_width_meters * k_near_shadow_lead_fraction))
     let shadow_center = math.Vec2.new(round_to_shadow_stride(point_ahead.x), round_to_shadow_stride(point_ahead.z))
@@ -703,7 +798,46 @@ fn World.move_near_shadow(mut world: World) -> StaleShadows
     let is_first_frame = world.has_shadows == 0
     world.near_shadow_center = shadow_center
     world.has_shadows = 1
-    StaleShadows { is_far_stale: is_first_frame, is_near_stale: is_first_frame || has_moved }
+    let light_dir = world.daylight().light_dir
+    let shadow_dir = vec3(light_dir.x, std.f32.max(light_dir.y, k_min_shadow_dir_sin), light_dir.z).normalize_or_zero()
+    let is_far_shadow_stale = is_first_frame || shadow_dir.sub(world.far_shadow_dir).length() > k_far_shadow_max_turn_radians
+    let is_near_shadow_stale = is_first_frame || has_moved || shadow_dir.sub(world.near_shadow_dir).length() > k_near_shadow_max_turn_radians
+    if is_far_shadow_stale
+    {
+        world.far_shadow_dir = shadow_dir
+    }
+    if is_near_shadow_stale
+    {
+        world.near_shadow_dir = shadow_dir
+    }
+    let has_light_jumped = light_dir.sub(world.sky_light_dir).length() > k_light_jump_radians
+    world.sky_light_dir = light_dir
+    if has_light_jumped
+    {
+        world.late_cloud_layer_count = k_cloud_refresh_layer_count
+    }
+    let first_cloud_layer = world.next_cloud_layer
+    let cloud_layer_count: u32 = 0
+    let is_sky_light_stale = false
+    if world.late_cloud_layer_count > 0
+    {
+        cloud_layer_count = k_catch_up_cloud_layers
+        world.late_cloud_layer_count -= k_catch_up_cloud_layers
+        is_sky_light_stale = true
+    }
+    else if world.sky_drawn_hour != world.day_hour
+    {
+        let is_cloud_turn = world.next_sky_step == 0
+        if is_cloud_turn
+        {
+            cloud_layer_count = 1
+        }
+        is_sky_light_stale = world.next_sky_step % 2 == 1 || world.is_day_held == 1
+        world.next_sky_step = (world.next_sky_step + 1) % k_steps_per_cloud_layer
+    }
+    world.next_cloud_layer = (first_cloud_layer + cloud_layer_count) % k_cloud_refresh_layer_count
+    world.sky_drawn_hour = world.day_hour
+    StaleMaps { is_far_shadow_stale, is_near_shadow_stale, is_sky_light_stale, first_cloud_layer, cloud_layer_count }
 }
 
 fn World.place_labels(world: World) needs { Page }
@@ -725,41 +859,43 @@ fn World.place_labels(world: World) needs { Page }
 }
 
 @export("world_frame")
-pub fn frame(mut world: World, height_grid: [f32], delta_time: f32, motion: f32, ahead: f32, aside: f32, rise: f32, boost: f32) needs { Gpu, Page }
+pub fn frame(mut world: World, height_grid: [f32], delta_time: f32, ahead: f32, aside: f32, rise: f32, boost: f32) needs { Gpu, Page }
 {
     if world.gpu.targets.color == 0
     {
         return
     }
     let clamped_delta_time = std.f32.clamp(delta_time, 0.0, k_max_delta_time_seconds)
-    world.time_seconds += clamped_delta_time * motion
-    if motion == 0.0
-    {
-        world.finish_rise()
-    }
+    world.time_seconds += clamped_delta_time
+    world.advance_day(clamped_delta_time)
     if ahead != 0.0 || aside != 0.0 || rise != 0.0
     {
         world.hurry_opening()
+        world.idle_seconds = 0.0
     }
     world.advance_rise(clamped_delta_time)
     let arrived_place: Option<u32> = .None
     if world.is_in_flight()
     {
         arrived_place = world.continue_flight(clamped_delta_time)
+        world.stop_gliding()
     }
     else
     {
         world.fly_freely(height_grid, clamped_delta_time, ahead, aside, rise, boost)
+        world.glide(clamped_delta_time)
+        world.drift_when_idle(height_grid, clamped_delta_time)
     }
     world.ease_landmark_glow(clamped_delta_time)
+    world.ease_lamp_power(clamped_delta_time)
     if world.next_openness_layer < k_openness_layer_count
     {
         bake_openness_layer(world.gpu, world.next_openness_layer)
         world.next_openness_layer += 1
     }
-    let stale_shadows = world.move_near_shadow()
+    let stale_maps = world.find_stale_maps()
     let views = world.views()
-    render(world.gpu, world.frame_data(views), world.tiles, world.block_tiles, views, stale_shadows)
+    render(world.gpu, world.frame_data(views), world.tiles, world.block_tiles, views, stale_maps)
     world.place_labels()
     if arrived_place is .Some(place)
     {

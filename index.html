@@ -5,11 +5,11 @@
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<title>Forest Sharp</title>
 	<meta name="description" content="Forest Sharp, rendering engineer and tools programmer in Chicago.">
-	<link rel="stylesheet" href="/world/world.css?v=20261230a">
+	<link rel="stylesheet" href="/world/world.css?v=20261230i">
 	<link rel="icon" href="data:,">
-	<link rel="preload" href="/world/world.wasm?v=20261230a" as="fetch" type="application/wasm" crossorigin>
-	<link rel="preload" href="/world/skyline.bin.gz?v=20261230a" as="fetch" crossorigin>
-	<script type="module" src="/world/world.js?v=20261230a"></script>
+	<link rel="preload" href="/world/world.wasm?v=20261230i" as="fetch" type="application/wasm" crossorigin>
+	<link rel="preload" href="/world/skyline.bin.gz?v=20261230i" as="fetch" crossorigin>
+	<script type="module" src="/world/world.js?v=20261230i"></script>
 </head>
 <body>
 	<pre id="stats" popover="manual"></pre>
@@ -30,16 +30,32 @@
 	</header>
 
 	<div aria-hidden="true">
-		<a class="label" data-place="blog" tabindex="-1" href="/blog/blog.md.html">Blog <small>Sears Tower</small></a>
-		<a class="label" data-place="about" tabindex="-1" href="/about/about.md.html">About <small>St. Regis</small></a>
-		<a class="label" data-place="resume" tabindex="-1" href="/resume/resume.md.html">Resume <small>John Hancock</small></a>
+		<a class="label" hidden data-place="blog" tabindex="-1" href="/blog/blog.md.html">Blog <small>Sears Tower</small></a>
+		<a class="label" hidden data-place="about" tabindex="-1" href="/about/about.md.html">About <small>St. Regis</small></a>
+		<a class="label" hidden data-place="resume" tabindex="-1" href="/resume/resume.md.html">Resume <small>John Hancock</small></a>
 	</div>
 
-	<p class="hint">
-		<span class="mouse-only">Drag to look, scroll or WASD to fly, Q and E for down and up, Shift for speed</span>
-		<span class="touch-only">Drag to look, pinch to fly, tap a tower to visit</span>
-		<small>Map data &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>, <a href="https://overturemaps.org">Overture Maps</a>, City of Chicago</small>
-	</p>
+	<footer>
+		<div class="clock">
+			<output for="hour-ruler"></output>
+			<div class="ruler">
+				<input id="hour-ruler" type="range" min="0" max="24" step="any" aria-label="Time of day">
+				<div aria-hidden="true"><span>12 am</span><span>6 am</span><span>noon</span><span>6 pm</span><span>12 am</span></div>
+			</div>
+			<button id="play-pause" type="button" aria-label="Pause the day">
+				<svg viewBox="0 0 12 12" aria-hidden="true">
+					<path class="pause-icon" d="M2 1h3v10H2zM7 1h3v10H7z"/>
+					<path class="play-icon" d="M2 1l9 5-9 5z"/>
+				</svg>
+			</button>
+			<button id="real-time" type="button" aria-pressed="false" title="Follow the clock and the sun in Chicago right now">Real time</button>
+		</div>
+		<p class="hint">
+			<span class="mouse-only">Drag to look, scroll or WASD to fly, Q and E for down and up, Shift for speed</span>
+			<span class="touch-only">Drag to look, pinch to fly, tap a tower to visit</span>
+			<small>Map data &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>, <a href="https://overturemaps.org">Overture Maps</a>, City of Chicago</small>
+		</p>
+	</footer>
 
 	<dialog id="page" aria-label="Page">
 		<div class="bar">

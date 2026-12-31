@@ -130,6 +130,80 @@ test "a drag turns the view the way it goes, so the scene slides the other way"
     assert is_near(after.y - before.y, -0.05, 0.02)
 }
 
+fn drag_view(mut world: World, step_count: u64)
+{
+    for _ in 0..step_count
+    {
+        let turn = math.Vec2.new(0.01, 0.0)
+        world.turn_view(turn)
+        world.look_turn = world.look_turn.add(turn)
+        world.glide(k_test_frame_seconds)
+    }
+}
+
+fn wait_idle(mut world: World, height_grid: [f32], seconds: f32)
+{
+    for _ in 0..(seconds / k_test_frame_seconds).to_u64()
+    {
+        world.glide(k_test_frame_seconds)
+        world.drift_when_idle(height_grid, k_test_frame_seconds)
+    }
+}
+
+const k_test_frame_seconds: f32 = 0.016
+
+test "a flicked view glides on and settles, but one held still before release stays put"
+{
+    let world = new_world(k_no_resources)
+    hold_view(mut world)
+    drag_view(mut world, 10)
+    let flicked_yaw = world.yaw
+    release_view(mut world)
+    for _ in 0..200u64
+    {
+        world.glide(k_test_frame_seconds)
+    }
+    let glided_radians = world.yaw - flicked_yaw
+    assert glided_radians > 0.05 && glided_radians < 0.3 && world.look_velocity.length() == 0.0
+
+    hold_view(mut world)
+    drag_view(mut world, 10)
+    for _ in 0..30u64
+    {
+        world.glide(k_test_frame_seconds)
+    }
+    let aimed_yaw = world.yaw
+    release_view(mut world)
+    for _ in 0..200u64
+    {
+        world.glide(k_test_frame_seconds)
+    }
+    assert is_near(world.yaw, aimed_yaw, 0.001)
+}
+
+test "an untouched view drifts after a while, keeps the city in sight and stops when a visitor returns"
+{
+    let world = new_world(k_no_resources)
+    let height_grid = empty_height_grid()
+    world.finish_rise()
+    wait_idle(mut world, height_grid, k_drift_delay_seconds - 1.0)
+    assert world.eye.sub(k_start_eye).length() == 0.0
+    let farthest: f32 = 0.0
+    for _ in 0..40u64
+    {
+        wait_idle(mut world, height_grid, 3.0)
+        farthest = std.f32.max(farthest, world.eye.sub(k_start_eye).length())
+        assert is_near(world.yaw, k_start_yaw, 0.25)
+        assert world.project(label_point(k_places[k_regis_place])) is .Some(_)
+    }
+    assert farthest > 150.0 && farthest < 700.0
+    note_visitor(mut world)
+    wait_idle(mut world, height_grid, 2.0)
+    let rest_eye = world.eye
+    wait_idle(mut world, height_grid, 2.0)
+    assert world.eye.sub(rest_eye).length() == 0.0
+}
+
 test "each landmark can be picked from the start, but not through another tower"
 {
     provide { std.sys.Host }
@@ -218,6 +292,8 @@ test "the shader and the engine agree on their shared layout"
         "const k_map_min_meters = vec2f($k_grid_min_x_meters, $k_grid_min_z_meters);",
         "const k_map_size_meters = vec2f(${k_grid_columns.to_f32() * k_grid_cell_meters}, ${k_grid_rows.to_f32() * k_grid_cell_meters});",
         "const k_street_level_meters = $k_street_level_meters;",
+        "const k_lamp_post_side_count = ${k_lamp_post_vertex_count / 18}u;",
+        "const k_car_light_count = ${k_far_car_glow_vertex_count / 6}u;",
         "const k_style_shift = ${k_style_shift}u;",
         "const k_color_shift = ${k_color_shift}u;",
         "const k_seed_mask = ${k_seed_mask}u;",
@@ -228,6 +304,7 @@ test "the shader and the engine agree on their shared layout"
         "const k_style_regis = ${k_style_regis}u;",
         "const k_middle_tree_first_vertex = ${k_near_tree_vertex_count}u;",
         "const k_far_tree_first_vertex = ${far_tree_first_vertex}u;",
+        "const k_everything_layer = ${k_cloud_refresh_layer_count}u;",
         "const k_openness_layer_count = ${k_openness_layer_count.to_f32()};",
         "const k_block_tiles_per_row = ${k_block_tiles_per_row}u;",
         "const k_block_tile_number_range = ${k_block_tile_number_range}u;",
@@ -262,6 +339,7 @@ test "fixed arrays have room for exactly what is counted"
     assert world.block_tiles.len() == k_block_tile_capacity
     assert k_empty_tile.ranges.len() == k_kind_count && k_no_pipelines.city.len() == k_kind_count
     assert k_places.len() == k_place_count && world.landmark_glow.len() == k_place_count
+    assert k_cloud_refresh_layer_count % k_catch_up_cloud_layers == 0
     assert k_triangle_float_count == 3 * k_vertex_float_count
 }
 
@@ -358,12 +436,15 @@ test "the skyline file reserves room for the whole city, and not much more"
             }
             fill.tree_count += (mesh.trees.len() / k_instance_float_count).to_u32()
             fill.car_count += (mesh.cars.len() / k_instance_float_count).to_u32()
+            fill.lamp_count += (mesh.lamps.len() / k_instance_float_count).to_u32()
         }
         let vertex_capacity = file_vertex_count + k_plant_vertex_capacity + k_landmark_vertex_capacity
         let spare_vertex_count = vertex_capacity.to_i32() - fill.vertex_count.to_i32()
         let spare_car_count = k_car_capacity.to_i32() - fill.car_count.to_i32()
         assert spare_vertex_count >= 0 && spare_vertex_count < 30000
         assert spare_car_count >= 0 && spare_car_count < 1000
+        let spare_lamp_count = k_lamp_capacity.to_i32() - fill.lamp_count.to_i32()
+        assert spare_lamp_count >= 0 && spare_lamp_count < 1000
         assert fill.tree_count == file_tree_count
     }
 }
@@ -501,7 +582,7 @@ fn simulate_device(mut pace: Pace, seconds: f32, full_scale_frame_seconds: f32, 
     let elapsed_seconds: f32 = 0.0
     while elapsed_seconds < seconds
     {
-        let scale = k_resolution_scales[pace.scale_level.to_u64()]
+        let scale = k_resolution_scales[pace.quality_level.to_u64()]
         let render_seconds = fixed_frame_seconds + (full_scale_frame_seconds - fixed_frame_seconds) * scale * scale
         let delta_time = std.f32.max(std.f32.ceil(render_seconds * k_display_refresh_hertz - k_refresh_rounding_slack), 1.0) / k_display_refresh_hertz
         pace.note_frame(delta_time)
@@ -516,20 +597,20 @@ test "a fast device keeps full resolution through a hitch and a spell in the bac
     pace.note_frame(0.2)
     pace.note_frame(90.0)
     simulate_device(mut pace, 20.0, 0.008, 0.001)
-    assert pace.scale_level == 0
+    assert pace.quality_level == k_full_resolution_level
 }
 
 test "a slow device drops one step and seldom tries a higher one"
 {
     let pace = k_new_pace
     simulate_device(mut pace, 5.0, 0.028, 0.001)
-    assert pace.scale_level == 1
+    assert pace.quality_level == 2
     let retry_count: u32 = 0
     for _ in 0..600u64
     {
-        let previous_level = pace.scale_level
+        let previous_level = pace.quality_level
         simulate_device(mut pace, 1.0, 0.028, 0.001)
-        if pace.scale_level < previous_level
+        if pace.quality_level < previous_level
         {
             retry_count += 1
         }
@@ -541,14 +622,130 @@ test "a very slow device drops to the bottom and recovers once the load is gone"
 {
     let pace = k_new_pace
     simulate_device(mut pace, 10.0, 0.060, 0.001)
-    assert pace.scale_level == 2
+    assert pace.quality_level == 3
     simulate_device(mut pace, 60.0, 0.008, 0.001)
-    assert pace.scale_level == 0
+    assert pace.quality_level == k_full_resolution_level
 }
 
 test "a device held back by something other than pixels stays at full resolution"
 {
     let pace = k_new_pace
     simulate_device(mut pace, 20.0, 0.033, 0.033)
-    assert pace.scale_level == 0 && pace.rest_seconds > 0.0
+    assert pace.quality_level == k_full_resolution_level && pace.rest_seconds > 0.0
+}
+
+test "night lights are the first thing a slow computer gives up, and phones never get them"
+{
+    let phone_pace = k_new_pace
+    simulate_device(mut phone_pace, 400.0, 0.004, 0.001)
+    assert !phone_pace.can_light_night()
+
+    let pace = k_new_pace
+    pace.allow_night_lights()
+    simulate_device(mut pace, 60.0, 0.008, 0.001)
+    assert pace.can_light_night()
+    simulate_device(mut pace, 1.5, 0.030, 0.001)
+    assert !pace.can_light_night() && k_resolution_scales[pace.quality_level.to_u64()] == 1.0
+    simulate_device(mut pace, 60.0, 0.008, 0.001)
+    assert pace.can_light_night()
+}
+
+test "street lamps shine at night only, once their map is drawn, and fade when they are given up"
+{
+    let world = new_world(k_no_resources)
+    world.pace.allow_night_lights()
+    world.day_hour = 0.0
+    world.ease_lamp_power(5.0)
+    assert world.lamp_brightness() == 0.0
+    world.has_lamp_map = 1
+    world.ease_lamp_power(0.1)
+    assert world.lamp_brightness() > 0.0 && world.lamp_brightness() < 1.0
+    world.ease_lamp_power(5.0)
+    assert world.lamp_brightness() == 1.0
+    world.day_hour = k_noon_hour
+    assert world.lamp_brightness() == 0.0
+    world.day_hour = 0.0
+    world.pace.quality_level = k_full_resolution_level
+    world.ease_lamp_power(5.0)
+    assert world.lamp_brightness() == 0.0
+}
+
+fn daylight_in_march(hour: f32) -> Daylight
+{
+    daylight_at(SolarTime { hour, declination: k_start_declination_radians }, hour)
+}
+
+test "the day starts with the morning sun over the lake and turns to a moonlit night"
+{
+    let morning = daylight_in_march(k_start_hour)
+    assert is_near(morning.sun_dir.x, 0.867, 0.001) && is_near(morning.sun_dir.y, 0.292, 0.001) && is_near(morning.sun_dir.z, 0.404, 0.001)
+    assert is_near(morning.light_radiance.x, k_start_sun_radiance.x, 0.02) && is_near(morning.light_radiance.z, k_start_sun_radiance.z, 0.02)
+    assert is_near(morning.exposure, k_day_exposure, 0.001) && morning.night == 0.0
+    let midnight = daylight_in_march(0.0)
+    assert midnight.sun_dir.y < -0.5 && midnight.light_dir.y > 0.5 && midnight.night == 1.0
+    assert daylight_in_march(17.0).sun_dir.x < 0.0
+}
+
+test "the light never jumps, even when the moon takes over from the sun"
+{
+    let step_count: u64 = 24000
+    let change_count: u64 = 0
+    let previous = daylight_in_march(0.0)
+    for step_index in 1..=step_count
+    {
+        let current = daylight_in_march(k_hours_per_day * step_index.to_f32() / step_count.to_f32())
+        assert is_near(current.light_dir.length(), 1.0, 0.001)
+        let has_changed_light = current.light_dir.dot(previous.light_dir) < 0.0
+        if has_changed_light
+        {
+            change_count += 1
+            assert current.light_radiance.length() == 0.0 && previous.light_radiance.length() == 0.0
+        }
+        assert current.light_radiance.sub(previous.light_radiance).length() < 0.2
+        assert is_near(current.lit_window_fraction, previous.lit_window_fraction, 0.001)
+        assert is_near(current.exposure, previous.exposure, 0.01)
+        previous = current
+    }
+    assert change_count == 2
+}
+
+test "a day lasts five minutes unless told otherwise"
+{
+    let world = new_world(k_no_resources)
+    let frame_seconds: f32 = 0.1
+    for _ in 0..1500
+    {
+        world.advance_day(frame_seconds)
+    }
+    assert is_near(world.day_hour, k_start_hour + 12.0, 0.05)
+    set_day_length(mut world, 0.0)
+    assert world.day_seconds == k_default_day_seconds
+    set_day_length(mut world, 600.0)
+    assert world.day_seconds == 600.0
+}
+
+test "the real sun rises and sets over Chicago when the almanac says"
+{
+    let sunrise_sin: f32 = -0.0145
+    for (days_since_2000, utc_hour) in [(9667.9271f32, 10.25f32), (9668.5618, 1.4833), (9851.0521, 13.25), (9851.4326, 22.3833)]
+    {
+        assert is_near(sun_dir_at(solar_time_in_chicago(days_since_2000, utc_hour)).y, sunrise_sin, 0.008)
+    }
+    let june_noon = sun_dir_at(solar_time_in_chicago(9668.2444, 17.8667))
+    let december_noon = sun_dir_at(solar_time_in_chicago(9851.2424, 17.8167))
+    assert is_near(std.f32.asin(june_noon.y), 1.2488, 0.004) && is_near(june_noon.x, 0.0, 0.01)
+    assert is_near(std.f32.asin(december_noon.y), 0.4309, 0.004) && is_near(december_noon.x, 0.0, 0.01)
+}
+
+test "the ruler holds the time it is given, and the day carries on when it is let go"
+{
+    let world = new_world(k_no_resources)
+    hold_real_time(mut world, 9668.2444, 17.8667, 12.8667)
+    assert is_near(clock_hour(world), 12.8667, 0.001) && is_near(world.day_hour, 12.0, 0.02)
+    hold_clock_hour(mut world, 0.5)
+    world.advance_day(1.0)
+    assert is_near(clock_hour(world), 0.5, 0.001)
+    release_day(mut world)
+    world.advance_day(k_default_day_seconds / k_hours_per_day)
+    assert is_near(clock_hour(world), 1.5, 0.001)
 }

@@ -4,7 +4,8 @@ namespace world
 @derive(Copy)
 pub struct Pace
 {
-    scale_level: u32
+    finest_level: u32
+    quality_level: u32
     window_seconds: f32
     window_frame_count: u32
     window_late_count: u32
@@ -15,7 +16,9 @@ pub struct Pace
     rest_seconds: f32
 }
 
-const k_resolution_scales: [f32; 3] = [1.0, 0.7, 0.5]
+const k_night_lights_level: u32 = 0
+const k_full_resolution_level: u32 = 1
+const k_resolution_scales: [f32; 4] = [1.0, 1.0, 0.7, 0.5]
 const k_late_frame_seconds: f32 = 0.022
 const k_max_counted_frame_seconds: f32 = 0.5
 const k_window_min_seconds: f32 = 1.0
@@ -26,7 +29,18 @@ const k_trial_passed_seconds: f32 = 3.0
 const k_unhelped_frame_time_ratio: f32 = 0.9
 const k_rest_after_no_help_seconds: f32 = 60.0
 
-const k_new_pace: Pace = Pace { scale_level: 0, window_seconds: 0.0, window_frame_count: 0, window_late_count: 0, smooth_seconds: 0.0, patience_seconds: k_initial_patience_seconds, is_trying_higher_scale: 0, full_scale_frame_seconds: 0.0, rest_seconds: 0.0 }
+const k_new_pace: Pace = Pace { finest_level: k_full_resolution_level, quality_level: k_full_resolution_level, window_seconds: 0.0, window_frame_count: 0, window_late_count: 0, smooth_seconds: 0.0, patience_seconds: k_initial_patience_seconds, is_trying_higher_scale: 0, full_scale_frame_seconds: 0.0, rest_seconds: 0.0 }
+
+fn Pace.allow_night_lights(mut pace: Pace)
+{
+    pace.finest_level = k_night_lights_level
+    pace.quality_level = k_night_lights_level
+}
+
+fn Pace.can_light_night(pace: Pace) -> bool
+{
+    pace.quality_level == k_night_lights_level
+}
 
 fn Pace.note_frame(mut pace: Pace, delta_time: f32)
 {
@@ -64,9 +78,9 @@ fn Pace.raise_scale_when_patient(mut pace: Pace, window_seconds: f32)
     {
         pace.is_trying_higher_scale = 0
     }
-    if pace.scale_level > 0 && pace.smooth_seconds > pace.patience_seconds
+    if pace.quality_level > pace.finest_level && pace.smooth_seconds > pace.patience_seconds
     {
-        pace.scale_level -= 1
+        pace.quality_level -= 1
         pace.smooth_seconds = 0.0
         pace.is_trying_higher_scale = 1
     }
@@ -84,19 +98,19 @@ fn Pace.lower_scale(mut pace: Pace, mean_frame_seconds: f32)
     {
         return
     }
-    if pace.scale_level == 0
+    if pace.quality_level <= k_full_resolution_level
     {
         pace.full_scale_frame_seconds = mean_frame_seconds
     }
-    let has_lower_scale = pace.scale_level.to_u64() + 1 < k_resolution_scales.len()
+    let has_lower_scale = pace.quality_level.to_u64() + 1 < k_resolution_scales.len()
     let has_fewer_pixels_not_helped = mean_frame_seconds > pace.full_scale_frame_seconds * k_unhelped_frame_time_ratio
     if has_lower_scale
     {
-        pace.scale_level += 1
+        pace.quality_level += 1
     }
     else if has_fewer_pixels_not_helped
     {
-        pace.scale_level = 0
+        pace.quality_level = k_full_resolution_level
         pace.rest_seconds = k_rest_after_no_help_seconds
     }
 }
@@ -104,9 +118,9 @@ fn Pace.lower_scale(mut pace: Pace, mean_frame_seconds: f32)
 @export("world_pace")
 pub fn pace(mut world: World, delta_time: f32) -> f32
 {
-    if !world.is_settling()
+    if !world.is_settling() && world.late_cloud_layer_count == 0
     {
         world.pace.note_frame(delta_time)
     }
-    k_resolution_scales[world.pace.scale_level.to_u64()]
+    k_resolution_scales[world.pace.quality_level.to_u64()]
 }

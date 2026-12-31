@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { create_button, create_range_control } from "../controls.js?v=20261229a";
+import { create_button, create_range_control } from "../controls.js?v=20261230a";
 import {
 	add_help,
 	dispose_scene,
@@ -15,7 +15,7 @@ import {
 	k_viewer_near_plane,
 	k_yellow_color,
 	orbit_from_keyboard
-} from "../scene-tools.js?v=20261229a";
+} from "../scene-tools.js?v=20261230a";
 
 const k_epsilon = 1e-5;
 const k_default_camera_position = new THREE.Vector3(8, 6.5, 9);

@@ -1,0 +1,219 @@
+namespace world
+
+@derive(Copy)
+struct Daylight
+{
+    sun_dir: math.Vec3
+    light_dir: math.Vec3
+    light_radiance: math.Vec3
+    disc_gain: f32
+    night: f32
+    lit_window_fraction: f32
+    exposure: f32
+}
+
+const k_hours_per_day: f32 = 24.0
+const k_noon_hour: f32 = 12.0
+const k_start_hour: f32 = 7.95524
+const k_default_day_seconds: f32 = 300.0
+const k_latitude_radians: f32 = 0.730944
+const k_longitude_hours: f32 = -5.842
+const k_start_declination_radians: f32 = -0.106055
+
+const k_start_solar_time: SolarTime = SolarTime { hour: k_start_hour, declination: k_start_declination_radians }
+
+const k_start_sun_radiance: math.Vec3 = math.Vec3 { x: 15.2, y: 11.6, z: 7.5 }
+const k_start_air_mass: f32 = 3.413
+const k_air_optical_depth: math.Vec3 = math.Vec3 { x: 0.072, y: 0.152, z: 0.282 }
+const k_horizon_air_mass_offset: f32 = 0.025
+const k_horizon_air_mass_falloff: f32 = 11.0
+const k_sun_faded_in_sin: f32 = 0.04
+const k_sun_disc_gain: f32 = 40.0
+
+const k_moon_radiance: math.Vec3 = math.Vec3 { x: 0.24, y: 0.32, z: 0.47 }
+const k_moon_takeover_sin: f32 = 0.1
+const k_moon_fade_start_sin: f32 = 0.16
+const k_moon_faded_in_sin: f32 = 0.3
+const k_moon_disc_gain: f32 = 14.0
+
+const k_night_full_sun_sin: f32 = -0.1
+const k_night_gone_sun_sin: f32 = 0.08
+const k_day_exposure: f32 = 0.74
+const k_night_exposure: f32 = 1.5
+
+const k_lamps_on_night: f32 = 0.35
+const k_lamps_full_night: f32 = 0.75
+
+const k_lit_windows_by_hour: [(f32, f32); 9] = [
+    (0.0, 0.24),
+    (4.0, 0.08),
+    (6.0, 0.20),
+    (7.9, 0.09),
+    (15.5, 0.09),
+    (17.5, 0.30),
+    (19.5, 0.50),
+    (22.0, 0.38),
+    (24.0, 0.24),
+]
+
+const k_radians_per_degree: f32 = 0.0174533
+const k_orbit_start_degrees: f32 = 357.529
+const k_orbit_degrees_per_day: f32 = 0.985600
+const k_sun_longitude_start_degrees: f32 = 280.459
+const k_sun_longitude_degrees_per_day: f32 = 0.985647
+const k_orbit_stretch_degrees: f32 = 1.915
+const k_orbit_second_stretch_degrees: f32 = 0.020
+const k_axis_tilt_radians: f32 = 0.409088
+
+@derive(Copy)
+struct SolarTime
+{
+    hour: f32
+    declination: f32
+}
+
+fn solar_time_in_chicago(days_since_2000: f32, utc_hour: f32) -> SolarTime
+{
+    let orbit_angle = (k_orbit_start_degrees + k_orbit_degrees_per_day * days_since_2000) * k_radians_per_degree
+    let average_longitude = (k_sun_longitude_start_degrees + k_sun_longitude_degrees_per_day * days_since_2000) * k_radians_per_degree
+    let stretch = (k_orbit_stretch_degrees * std.f32.sin(orbit_angle) + k_orbit_second_stretch_degrees * std.f32.sin(2.0f32 * orbit_angle)) * k_radians_per_degree
+    let sun_longitude = average_longitude + stretch
+    let right_ascension = std.f32.atan2(std.f32.cos(k_axis_tilt_radians) * std.f32.sin(sun_longitude), std.f32.cos(sun_longitude))
+    let sundial_lead = std.f32.rem_euclid(average_longitude - right_ascension + std.f32.PI, std.f32.TAU) - std.f32.PI
+    let hour = utc_hour + k_longitude_hours + sundial_lead * k_hours_per_day / std.f32.TAU
+    SolarTime { hour: std.f32.rem_euclid(hour, k_hours_per_day), declination: std.f32.asin(std.f32.sin(k_axis_tilt_radians) * std.f32.sin(sun_longitude)) }
+}
+
+fn sun_dir_at(solar_time: SolarTime) -> math.Vec3
+{
+    let hour_angle = (solar_time.hour - k_noon_hour) * std.f32.TAU / k_hours_per_day
+    let latitude_sin = std.f32.sin(k_latitude_radians)
+    let latitude_cos = std.f32.cos(k_latitude_radians)
+    let declination_sin = std.f32.sin(solar_time.declination)
+    let declination_cos = std.f32.cos(solar_time.declination)
+    let toward_noon = declination_cos * std.f32.cos(hour_angle)
+    vec3(
+        -declination_cos * std.f32.sin(hour_angle),
+        latitude_sin * declination_sin + latitude_cos * toward_noon,
+        latitude_sin * toward_noon - latitude_cos * declination_sin,
+    )
+}
+
+fn sunlight_reaching_ground(sun_sin: f32) -> math.Vec3
+{
+    let air_mass = 1.0f32 / (sun_sin + k_horizon_air_mass_offset * std.f32.exp(-k_horizon_air_mass_falloff * sun_sin))
+    let extra_air_mass = air_mass - k_start_air_mass
+    let visibility = std.f32.smoothstep(0.0, k_sun_faded_in_sin, sun_sin)
+    vec3(
+        k_start_sun_radiance.x * std.f32.exp(-k_air_optical_depth.x * extra_air_mass) * visibility,
+        k_start_sun_radiance.y * std.f32.exp(-k_air_optical_depth.y * extra_air_mass) * visibility,
+        k_start_sun_radiance.z * std.f32.exp(-k_air_optical_depth.z * extra_air_mass) * visibility,
+    )
+}
+
+fn lit_window_fraction_at(hour: f32) -> f32
+{
+    for entry_index in 1..k_lit_windows_by_hour.len()
+    {
+        let (start_hour, start_fraction) = k_lit_windows_by_hour[entry_index - 1]
+        let (end_hour, end_fraction) = k_lit_windows_by_hour[entry_index]
+        if hour <= end_hour
+        {
+            return std.f32.lerp(start_fraction, end_fraction, (hour - start_hour) / (end_hour - start_hour))
+        }
+    }
+    let (_, last_fraction) = k_lit_windows_by_hour[k_lit_windows_by_hour.len() - 1]
+    last_fraction
+}
+
+fn daylight_at(solar_time: SolarTime, clock_hour: f32) -> Daylight
+{
+    let sun_dir = sun_dir_at(solar_time)
+    let night = 1.0f32 - std.f32.smoothstep(k_night_full_sun_sin, k_night_gone_sun_sin, sun_dir.y)
+    let is_moon_lighting = sun_dir.y < -k_moon_takeover_sin
+    let light_dir = sun_dir
+    let light_radiance = sunlight_reaching_ground(std.f32.max(sun_dir.y, 0.0))
+    let disc_gain = k_sun_disc_gain
+    if is_moon_lighting
+    {
+        light_dir = sun_dir.scale(-1.0)
+        light_radiance = k_moon_radiance.scale(std.f32.smoothstep(k_moon_fade_start_sin, k_moon_faded_in_sin, light_dir.y))
+        disc_gain = k_moon_disc_gain
+    }
+    Daylight {
+        sun_dir
+        light_dir
+        light_radiance
+        disc_gain
+        night
+        lit_window_fraction: lit_window_fraction_at(clock_hour)
+        exposure: std.f32.lerp(k_day_exposure, k_night_exposure, night)
+    }
+}
+
+fn World.solar_time(world: World) -> SolarTime
+{
+    SolarTime { hour: world.day_hour, declination: world.sun_declination }
+}
+
+fn World.shown_hour(world: World) -> f32
+{
+    std.f32.rem_euclid(world.day_hour + world.clock_offset_hours, k_hours_per_day)
+}
+
+fn World.lamp_brightness(world: World) -> f32
+{
+    world.lamp_power * std.f32.smoothstep(k_lamps_on_night, k_lamps_full_night, world.daylight().night)
+}
+
+fn World.daylight(world: World) -> Daylight
+{
+    daylight_at(world.solar_time(), world.shown_hour())
+}
+
+@export("world_clock_hour")
+pub fn clock_hour(world: World) -> f32
+{
+    world.shown_hour()
+}
+
+@export("world_hold_clock_hour")
+pub fn hold_clock_hour(mut world: World, hour: f32)
+{
+    world.is_day_held = 1
+    world.day_hour = std.f32.rem_euclid(hour - world.clock_offset_hours, k_hours_per_day)
+}
+
+@export("world_hold_real_time")
+pub fn hold_real_time(mut world: World, days_since_2000: f32, utc_hour: f32, chicago_hour: f32)
+{
+    let solar_time = solar_time_in_chicago(days_since_2000, utc_hour)
+    world.is_day_held = 1
+    world.day_hour = solar_time.hour
+    world.sun_declination = solar_time.declination
+    world.clock_offset_hours = chicago_hour - solar_time.hour
+}
+
+@export("world_release_day")
+pub fn release_day(mut world: World)
+{
+    world.is_day_held = 0
+}
+
+fn World.advance_day(mut world: World, delta_time: f32)
+{
+    if world.is_day_held == 1
+    {
+        return
+    }
+    world.day_hour = std.f32.rem_euclid(world.day_hour + delta_time * k_hours_per_day / world.day_seconds, k_hours_per_day)
+}
+
+@export("world_set_day_length")
+pub fn set_day_length(mut world: World, seconds: f32)
+{
+    if seconds > 0.0
+    {
+        world.day_seconds = seconds
+    }
+}

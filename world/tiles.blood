@@ -15,6 +15,9 @@ const k_tree_bounds_height_meters: f32 = 11.0
 const k_car_bounds_radius_meters: f32 = 3.0
 const k_car_bounds_height_meters: f32 = 2.5
 
+const k_lamp_bounds_radius_meters: f32 = 3.0
+const k_lamp_bounds_height_meters: f32 = 10.0
+
 const k_beyond_everything_meters: f32 = 1.0e9
 
 @repr(C)
@@ -39,10 +42,12 @@ pub struct Tile
     tree_count: u32
     first_car: u32
     car_count: u32
+    first_lamp: u32
+    lamp_count: u32
     arrival_milliseconds: u32
 }
 
-const k_empty_tile: Tile = Tile { low_corner: math.Vec3 { x: 1.0e9, y: 1.0e9, z: 1.0e9 }, high_corner: math.Vec3 { x: -1.0e9, y: -1.0e9, z: -1.0e9 }, ranges: [k_empty_draw_range; 4], first_tree: 0, tree_count: 0, first_car: 0, car_count: 0, arrival_milliseconds: 0 }
+const k_empty_tile: Tile = Tile { low_corner: math.Vec3 { x: 1.0e9, y: 1.0e9, z: 1.0e9 }, high_corner: math.Vec3 { x: -1.0e9, y: -1.0e9, z: -1.0e9 }, ranges: [k_empty_draw_range; 4], first_tree: 0, tree_count: 0, first_car: 0, car_count: 0, first_lamp: 0, lamp_count: 0, arrival_milliseconds: 0 }
 
 fn min_of_three(first: f32, second: f32, third: f32) -> f32
 {
@@ -90,9 +95,10 @@ pub struct CityFill
     vertex_count: u32
     tree_count: u32
     car_count: u32
+    lamp_count: u32
 }
 
-const k_empty_fill: CityFill = CityFill { vertex_count: 0, tree_count: 0, car_count: 0 }
+const k_empty_fill: CityFill = CityFill { vertex_count: 0, tree_count: 0, car_count: 0, lamp_count: 0 }
 
 fn arrange_tile(mesh: Mesh, fill: CityFill) -> (Tile, Vec<f32>)
 {
@@ -121,6 +127,13 @@ fn arrange_tile(mesh: Mesh, fill: CityFill) -> (Tile, Vec<f32>)
     {
         let first_float = car_index * k_instance_float_count
         tile.include(vec3(mesh.cars[first_float], k_street_level_meters + k_car_bounds_height_meters, mesh.cars[first_float + 1]), k_car_bounds_radius_meters)
+    }
+    tile.first_lamp = fill.lamp_count
+    tile.lamp_count = (mesh.lamps.len() / k_instance_float_count).to_u32()
+    for lamp_index in 0..tile.lamp_count.to_u64()
+    {
+        let first_float = lamp_index * k_instance_float_count
+        tile.include(vec3(mesh.lamps[first_float], k_street_level_meters + k_lamp_bounds_height_meters, mesh.lamps[first_float + 1]), k_lamp_bounds_radius_meters)
     }
     (tile, sorted_data)
 }

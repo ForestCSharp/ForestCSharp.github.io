@@ -309,6 +309,11 @@ const k_two_lane_half_road_meters: f32 = 6.0
 const k_outer_lane_fraction: f32 = 0.72
 const k_inner_lane_fraction: f32 = 0.27
 
+const k_first_lamp_distance_meters: f32 = 3.0
+const k_lamp_spacing_meters: f32 = 32.0
+const k_lamp_curb_gap_meters: f32 = 1.0
+const k_lamp_id_seed: u64 = 5
+
 fn car_lane_offset(half_road_width: f32, car_id: f32) -> f32
 {
     if half_road_width <= k_two_lane_half_road_meters
@@ -337,6 +342,8 @@ fn read_ribbon(mut reader: Reader, words: [u16], mut mesh: Mesh, mut points: Vec
     let first_random_index = seed_at(points[0])
     let distance: f32 = 0.0
     let next_car_distance = k_first_car_distance_meters
+    let next_lamp_distance = k_first_lamp_distance_meters
+    let lamp_side: f32 = 1.0
     for point_index in 0..points.len() - 1
     {
         let segment_start = points[point_index]
@@ -367,6 +374,18 @@ fn read_ribbon(mut reader: Reader, words: [u16], mut mesh: Mesh, mut points: Vec
                 mesh.cars.push(value)
             }
             next_car_distance += k_car_min_gap_meters + k_car_extra_gap_meters * car_id * car_id
+        }
+        while half_road_width > 0.0 && next_lamp_distance < distance + segment_length
+        {
+            let to_curb = math.Vec2.new(-road_dir.y * lamp_side, road_dir.x * lamp_side)
+            let lamp_point = segment_start.add(road_dir.scale(next_lamp_distance - distance)).add(to_curb.scale(half_road_width + k_lamp_curb_gap_meters))
+            let lamp_id = random_fraction(k_lamp_id_seed, first_random_index + mesh.lamps.len(), k_random_steps)
+            for value in [lamp_point.x, lamp_point.y, std.f32.atan2(-to_curb.x, -to_curb.y), lamp_id]
+            {
+                mesh.lamps.push(value)
+            }
+            next_lamp_distance += k_lamp_spacing_meters
+            lamp_side = -lamp_side
         }
         distance += segment_length
     }
@@ -500,6 +519,7 @@ fn read_city_tile(mut reader: Reader, words: [u16], mut height_grid: [f32]) -> (
     }
     mesh.fine_vertex_data = fine_mesh.vertex_data
     mesh.cars = fine_mesh.cars
+    mesh.lamps = fine_mesh.lamps
     (tile_index, mesh)
 }
 

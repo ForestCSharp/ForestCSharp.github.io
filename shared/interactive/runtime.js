@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { k_background_color } from "./scene-tools.js?v=20261229a";
+import { k_background_color } from "./scene-tools.js?v=20261230a";
 
 const k_context_attributes = {
 	alpha: true,
@@ -37,7 +37,6 @@ class SharedRenderRuntime
 		this.m_clients = new Set();
 		this.m_is_frame_pending = false;
 		this.m_last_time_milliseconds = undefined;
-		this.m_reduced_motion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 		document.addEventListener("visibilitychange", () =>
 		{
@@ -46,11 +45,6 @@ class SharedRenderRuntime
 			{
 				this.m_clients.forEach((client) => client.invalidate());
 			}
-		});
-
-		this.m_reduced_motion.addEventListener("change", () =>
-		{
-			this.m_clients.forEach((client) => client.invalidate());
 		});
 	}
 
@@ -91,8 +85,7 @@ class SharedRenderRuntime
 
 		for (const client of this.m_clients)
 		{
-			const can_animate = client.is_animating && !this.m_reduced_motion.matches;
-			if (!client.is_visible || (!client.is_dirty && !can_animate))
+			if (!client.is_visible || (!client.is_dirty && !client.is_animating))
 			{
 				continue;
 			}
@@ -108,7 +101,7 @@ class SharedRenderRuntime
 				client.handle_render_error(error);
 			}
 
-			needs_another_frame ||= can_animate && client.is_visible;
+			needs_another_frame ||= client.is_animating && client.is_visible;
 		}
 
 		if (needs_another_frame)

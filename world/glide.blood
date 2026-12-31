@@ -1,0 +1,115 @@
+namespace world
+
+const k_look_speed_ease_per_second: f32 = 20.0
+const k_glide_slowdown_per_second: f32 = 4.5
+const k_max_glide_radians_per_second: f32 = 3.0
+const k_min_glide_radians_per_second: f32 = 0.002
+
+fn World.turn_view(mut world: World, turn: math.Vec2)
+{
+    world.yaw += turn.x
+    world.pitch = std.f32.clamp(world.pitch + turn.y, -k_max_pitch, k_max_pitch)
+}
+
+@export("world_hold_view")
+pub fn hold_view(mut world: World)
+{
+    world.is_view_held = 1
+    world.look_turn = math.Vec2.ZERO
+    world.look_velocity = math.Vec2.ZERO
+}
+
+@export("world_release_view")
+pub fn release_view(mut world: World)
+{
+    world.is_view_held = 0
+}
+
+fn World.glide(mut world: World, delta_time: f32)
+{
+    if delta_time <= 0.0
+    {
+        return
+    }
+    let turn = world.look_turn
+    world.look_turn = math.Vec2.ZERO
+    let has_turned = turn.x != 0.0 || turn.y != 0.0
+    if world.is_view_held == 1 || has_turned
+    {
+        world.look_velocity = world.look_velocity.lerp(turn.scale(1.0f32 / delta_time), 1.0f32 - std.f32.exp(-delta_time * k_look_speed_ease_per_second))
+        return
+    }
+    let speed = world.look_velocity.length()
+    if speed < k_min_glide_radians_per_second
+    {
+        world.look_velocity = math.Vec2.ZERO
+        return
+    }
+    if speed > k_max_glide_radians_per_second
+    {
+        world.look_velocity = world.look_velocity.scale(k_max_glide_radians_per_second / speed)
+    }
+    let kept_fraction = std.f32.exp(-delta_time * k_glide_slowdown_per_second)
+    world.turn_view(world.look_velocity.scale((1.0f32 - kept_fraction) / k_glide_slowdown_per_second))
+    world.look_velocity = world.look_velocity.scale(kept_fraction)
+}
+
+const k_drift_delay_seconds: f32 = 10.0
+const k_drift_start_ease_per_second: f32 = 0.7
+const k_drift_stop_ease_per_second: f32 = 6.0
+const k_min_drift_strength: f32 = 0.002
+const k_drift_radians_per_second: f32 = 0.012
+const k_drift_period_seconds: f32 = 60.0
+const k_drift_focus_per_meter_height: f32 = 13.0
+const k_drift_min_focus_meters: f32 = 100.0
+const k_drift_max_focus_meters: f32 = 3000.0
+
+@export("world_note_visitor")
+pub fn note_visitor(mut world: World)
+{
+    world.idle_seconds = 0.0
+}
+
+fn World.drift_when_idle(mut world: World, height_grid: [f32], delta_time: f32)
+{
+    let is_busy = world.is_view_held == 1 || world.hovered_place != k_no_place || world.is_settling()
+    world.idle_seconds = if is_busy
+    {
+        0.0
+    }
+    else
+    {
+        world.idle_seconds + delta_time
+    }
+    let is_drifting = world.idle_seconds > k_drift_delay_seconds
+    if is_drifting
+    {
+        world.drift_strength = std.f32.lerp(world.drift_strength, 1.0, 1.0f32 - std.f32.exp(-delta_time * k_drift_start_ease_per_second))
+    }
+    else
+    {
+        world.drift_strength *= std.f32.exp(-delta_time * k_drift_stop_ease_per_second)
+        if world.drift_strength < k_min_drift_strength
+        {
+            world.drift_strength = 0.0
+            world.drift_seconds = 0.0
+            return
+        }
+    }
+    let focus_distance = std.f32.clamp(world.eye.y * k_drift_focus_per_meter_height, k_drift_min_focus_meters, k_drift_max_focus_meters)
+    let turn_rate = k_drift_radians_per_second * world.drift_strength * std.f32.cos(world.drift_seconds * std.f32.TAU / k_drift_period_seconds)
+    let right = world.camera().right
+    let new_eye = slide_along_buildings(height_grid, world.eye, right.scale(turn_rate * focus_distance * delta_time))
+    world.yaw -= new_eye.sub(world.eye).dot(right) / focus_distance
+    world.eye = new_eye
+    world.drift_seconds += delta_time * world.drift_strength
+}
+
+fn World.stop_gliding(mut world: World)
+{
+    world.look_turn = math.Vec2.ZERO
+    world.look_velocity = math.Vec2.ZERO
+    world.idle_seconds = 0.0
+    world.drift_strength = 0.0
+    world.drift_seconds = 0.0
+}
